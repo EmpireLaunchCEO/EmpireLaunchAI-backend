@@ -56,6 +56,11 @@ import { applyAnswerToSelections, assembleVideoChat, buildPlannerConversationSec
 import { retryThenAsk } from './retryThenAsk.js';
 import { beginRenderRun, clearPaidFailure, endRenderRun, notePaidFailure, paidCall, paidCallAllowed, paidFailureFor, PaidCallBlockedError } from './paidCallGate.js';
 import { usageService } from './usageService.js';
+// THE RENDER CHECKER STOPS A FLAGGED VIDEO — AND REPAIRS IT FIRST (owner, Nov 30).
+// A flag is not a note in a report: each one gets its cheapest repair, the repaired
+// file is RE-PROBED, and it ships only when the flag is gone. A flag that survives
+// means no delivery, no quota spent, and one question in her chat.
+import { runRenderQcGate, qcDeliveryDecision, type QcGateResult } from './renderQcGate.js';
 /**
  * The narration options a scene's audio call carries. `voiceId` is the client's
  * PICKED voice (owner, 23 Nov): when present it wins over gender+tone, so the
@@ -5644,6 +5649,10 @@ if (!skipGeneration) {
     // is recorded here and the finished file is fitted back onto her selection before
     // it is uploaded (`fitDeliveredFileToSelection`).
     const narrationOverrun: Array<{ scene: number; plannedSeconds: number; grownSeconds: number }> = [];
+    // THE NARRATION FILE PER SCENE, kept for the QC gate: when the delivered file
+    // loses its sound, the cheapest repair is to re-mux these exact files — so the
+    // gate must be able to name them instead of guessing.
+    const narrationByScene: Array<{ sceneNumber: number; path: string }> = [];
     // ONE work dir for narration audio, shared by the growth pass and the assembly
     // loop below, so the same file is resolved (and, from R2, downloaded) once.
     const narrationWorkDir = path.join(process.cwd(), 'temp', 'scene-projects', projectId, 'narration');
@@ -5758,6 +5767,7 @@ if (!skipGeneration) {
         // camera never "snaps back" to 1.0 at a cut; a motion scene in between
         // resets the camera (new shot, no continuity to preserve).
         const sceneAudio = audioLocal && fs.existsSync(audioLocal) ? audioLocal : undefined;
+        if (sceneAudio) narrationByScene.push({ sceneNumber: Number(scene.sceneNumber), path: sceneAudio });
         const kbOpts: any = { kenburns: scene.visualType === 'still' };
         // RENDER #8 SCREEN-FIT (owner ADJUST #3): real screenshot stills (direct
         // image URL visualPrompt) fill the frame (cover) instead of letterboxing.
@@ -5983,16 +5993,148 @@ if (!skipGeneration) {
         }
         trace(`photo_in_frames project=${projectId} verdict=${photoInFrames.verdict} best=${photoInFrames.bestDistance} frames=${photoInFrames.framesChecked} repaired=${photoInFrames.repaired} scenes=[${photoInFrames.sceneNumbers.join(',')}]`);
       }
-      // POST-RENDER SMOOTHNESS QC (deterministic ffprobe; NO AI / NO paid render).
-      // Auto-flags choppy/silent/multi-audio renders BEFORE upload and surfaces the
-      // report on the draft payload for the GPT-5.2 exception-handler router
-      // (decision-only, no pixel/audio edits) to choose a deterministic fix from.
+      // ── THE RENDER CHECKER STOPS A FLAGGED VIDEO (owner, Nov 30) ─────────────
+      // This used to RECORD the flags and complete anyway, so a video with a black
+      // flash, a frozen picture, a dropped narration or the wrong length was delivered
+      // as if it were clean. Now every flag gets its cheapest repair, the repaired
+      // artefact is RE-PROBED, and the video ships only when the flag is gone. A flag
+      // that survives its whole ladder means: no upload, no quota spent, one question.
+      const deliveredScale = durationFit?.applied ? durationFit.factor : 1;
+      const deliveredEndSec = probeDuration(assembled);
+      const qcSceneWindows = complete.map((s: any, idx: number) => ({
+        sceneNumber: Number(s.sceneNumber),
+        startSec: (sceneStarts[idx] ?? 0) * deliveredScale,
+        endSec: Math.min(((sceneStarts[idx] ?? 0) + (sceneSeconds[idx] ?? 0)) * deliveredScale, deliveredEndSec),
+      }));
+      // THE FINAL STILL-HOLD IS DESIGNED, NOT A FREEZE (rule 11): the closing scene is
+      // padded to cover its narration end, so the seconds after the last spoken word
+      // are a held frame the PLAN asked for. A freeze inside that window never blocks.
+      const designedHoldWindows = (() => {
+        const idx = complete.length - 1;
+        if (idx < 0) return [] as Array<{ startSec: number; endSec: number }>;
+        const w = qcSceneWindows[idx];
+        if (!w || w.endSec <= w.startSec) return [];
+        const lastNarration = narrationByScene.find((n) => n.sceneNumber === Number(complete[idx].sceneNumber));
+        const narrationSeconds = lastNarration ? probeDuration(lastNarration.path) : 0;
+        const holdStart = Math.min(w.endSec, w.startSec + narrationSeconds * deliveredScale);
+        return w.endSec - holdStart > 0.3 ? [{ startSec: holdStart, endSec: w.endSec }] : [];
+      })();
       let qc: Record<string, any> | undefined;
+      let qcGate: QcGateResult | undefined;
       try {
-        qc = runRenderQC(assembled, { allowSilent: voice === 'none', matchCutJoins: joinReport ? Math.max(1, clips.length - 1) : 0 });
-        trace(`render_qc project=${projectId} ok=${qc.ok} flags=${(qc.flags || []).join('|') || 'none'}`);
-        if (!qc.ok) trace(`render_qc_warn project=${projectId} flags=${(qc.flags || []).join('|')}`);
-      } catch (qcErr: any) { trace(`render_qc_error project=${projectId} err=${qcErr?.message}`); }
+        qcGate = await runRenderQcGate({
+          media: assembled,
+          workDir: path.join(dir, 'qc-gate'),
+          selectedSeconds: selectedDurationSeconds,
+          band: deliveredDurationBand(selectedDurationSeconds),
+          voiceChosen: voice !== 'none',
+          matchCutJoins: joinReport ? Math.max(1, clips.length - 1) : 0,
+          designedHoldWindows,
+          sceneWindows: qcSceneWindows,
+          hooks: {
+            // The ONE delivered-length fit, re-used as the length ladder's first step.
+            fitLength: async (file: string, seconds: number) => {
+              const f = await fitDeliveredFileToSelection(file, seconds);
+              return { applied: f.applied, inBand: f.inBand, after: f.after };
+            },
+            narrationFiles: narrationByScene,
+          },
+          trace: (message: string) => trace(message),
+        });
+        const gateReport: Record<string, any> = qcGate.report as any;
+        qc = gateReport;
+        if (qcGate.media && qcGate.media !== assembled && fs.existsSync(qcGate.media)) {
+          assembled = qcGate.media;
+          trace(`qc_gate_delivered_repaired_file project=${projectId} file=${path.basename(assembled)}`);
+        }
+        trace(`render_qc project=${projectId} ok=${gateReport.ok} flags=${(gateReport.flags || []).join('|') || 'none'}`);
+      } catch (qcErr: any) {
+        // The gate itself could not run: record the measurement exactly as before
+        // rather than pretending the file was checked.
+        trace(`render_qc_error project=${projectId} err=${qcErr?.message}`);
+        try {
+          qc = runRenderQC(assembled, { allowSilent: voice === 'none', matchCutJoins: joinReport ? Math.max(1, clips.length - 1) : 0 });
+        } catch { /* measured nothing, claimed nothing */ }
+      }
+      if (qcGate && !qcGate.delivered) {
+        // ── NOTHING SHIPS ────────────────────────────────────────────────────
+        // No upload, no variants, no draft card: the file did not pass. The client
+        // spends no quota (rule 16), and she gets ONE question naming what is wrong
+        // and what would fix it (the #180/#181/#114 refusal path).
+        const decision = qcDeliveryDecision(qcGate);
+        const reason = `This video did not pass its check: ${qcGate.report.flags.join(', ')}`;
+        trace(`qc_gate_blocked project=${projectId} flags=${qcGate.report.flags.join('|')} repairs=${qcGate.steps.length} summary="${qcGate.summary}"`);
+        try {
+          await db.update(schema.videoProjects).set({
+            status: 'failed',
+            metadata: mergeCompletionMetadata(await liveProjectMetadata(projectId, pmeta), {
+              error: reason,
+              sceneCount: complete.length,
+              qcBlocked: {
+                flags: qcGate.report.flags,
+                report: qcGate.report,
+                repairs: qcGate.steps,
+                summary: qcGate.summary,
+              },
+            }),
+            updatedAt: new Date(),
+          }).where(eq(schema.videoProjects.id, projectId));
+        } catch (qcMetaErr: any) {
+          trace(`qc_block_persist_failed project=${projectId} err=${qcMetaErr?.message}`);
+        }
+        // A FAILED VIDEO COSTS HER NOTHING: the receipt is settled 'failed', which is
+        // what returns the allowance (getDailyRemaining counts only completed rows).
+        await this.settleSubmissionReceipt(projectId, userId, { status: 'failed', error: reason });
+        trace(`qc_block_quota_released project=${projectId} released=${decision.releaseQuota}`);
+        if (decision.refusal) {
+          try {
+            const [chatRow] = await db.select().from(schema.videoProjects).where(eq(schema.videoProjects.id, projectId)).limit(1);
+            const chatMeta = ((chatRow?.metadata as any) || {});
+            const stored = storedChatFromMetadata(chatMeta);
+            const turns = [...(stored?.turns || []), decision.refusal.turn];
+            await db.update(schema.videoProjects).set({
+              metadata: {
+                ...chatMeta,
+                chat: chatMetadata({ turns, awaitingAnswer: decision.refusal.ask.resolvable, selections: stored?.selections, question: decision.refusal.ask }),
+              },
+              updatedAt: new Date(),
+            }).where(eq(schema.videoProjects.id, projectId));
+            trace(`qc_refusal_question project=${projectId} turns=${turns.length} options=${decision.refusal.ask.options.length}`);
+          } catch (chatErr: any) {
+            trace(`qc_refusal_chat_failed project=${projectId} err=${chatErr?.message}`);
+          }
+        }
+        // ONE honest card in Operations, carrying the whole story: what was wrong,
+        // what repair was tried, and why it did not clear.
+        let qcBlockedTitle = 'Faceless Video';
+        try {
+          const [qcTitleRow] = await db.select({ title: schema.videoProjects.title }).from(schema.videoProjects).where(eq(schema.videoProjects.id, projectId)).limit(1);
+          if (qcTitleRow?.title) qcBlockedTitle = qcTitleRow.title;
+        } catch { /* the card still says which video it is by project id */ }
+        try {
+          await db.insert(schema.approvals).values({
+            id: uuidv4(),
+            userId,
+            type: 'video',
+            status: 'failed',
+            payload: {
+              assetId: uuidv4(),
+              title: qcBlockedTitle,
+              status: 'failed',
+              error: reason,
+              platforms: [],
+              qcBlocked: { flags: qcGate.report.flags, repairs: qcGate.steps, summary: qcGate.summary },
+              ...buildDraftBase(projectId, await liveProjectMetadata(projectId, pmeta), qc),
+            },
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          });
+          trace(`qc_block_failure_card project=${projectId}`);
+        } catch (cardErr: any) {
+          trace(`qc_block_failure_card_failed project=${projectId} err=${cardErr?.message}`);
+        }
+        return;
+      }
       // ── EXPORT VARIANTS FIRST — BEFORE the master R2 upload ──────────────
       // uploadLocalFile() fs.unlinkSync()s the local source after a successful
       // upload, so any variant pass that runs after the master upload is
