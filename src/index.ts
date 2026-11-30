@@ -1,7 +1,6 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
-import helmet from 'helmet';
 import morgan from 'morgan';
 import { createServer } from 'http';
 import path from 'path';
@@ -64,6 +63,7 @@ import { startDnaLabWorker } from './workers/dnaLabWorker.js';
 import { startAIWorker } from './services/queueService.js';
 import { webSocketService } from './services/websocketService.js';
 import { globalRateLimiter } from './middleware/rateLimiter.js';
+import { securityHeaders } from './middleware/securityHeaders.js';
 import { schedulerService } from './services/schedulerService.js';
 import { dnaVaultService } from './utils/dnaVaultService.js';
 
@@ -137,9 +137,10 @@ if (!process.env.VERCEL) {
   });
 }
 
-app.use((helmet as any)({
-  contentSecurityPolicy: false, // For easier testing with external assets/dashboard
-}));
+// Security headers come from ONE module (`middleware/securityHeaders.ts`), which
+// sends `Cross-Origin-Resource-Policy: cross-origin` so the site can play the
+// API's own voice samples, stills and videos. Mounted before every route below.
+app.use(securityHeaders);
 app.use(cors());
 app.use(morgan('dev'));
 
