@@ -829,13 +829,16 @@ export function measureTrueSpeechEndMs(file: string): number {
 export interface ConcatOptions {
   /**
    * HOW scenes are joined.
-   *   'xfade' (default, Faceless / Twin / legacy) — dissolve the boundary.
+   *   'xfade' (default, Faceless / Twin / legacy) - a CROSSFADE at the boundary
+   *   (`transition=fade`: a weighted average of the two pictures, never a dip through
+   *   black - the fadeblack join that put 0.2s of black at both scene joins of her
+   *   Nov 30 render is gone).
    *   'match-cut' (SCENE MODE, owner Nov 2) — NO TRANSITION AT ALL: each clip's
    *   edge black is cut out and the two clips are cut on their best-matching frame
    *   pair, then concatenated. This is what the owner asked for: "cant FFmpeg cut
    *   out ANY dip inbetween scenes? ... even ending a scene and starting the next
    *   one with the same image. if there is a 0.4 dip FFmpeg could stitch that out".
-   *   The cross-dissolve she rejected on Oct 12 ("transition flash") is never used.
+   *   A join never passes through black: the gate refuses that (see concatClips).
    */
   join?: 'xfade' | 'match-cut';
   /** Working directory for the join's cut clips (defaults under temp/). */
@@ -979,17 +982,22 @@ export function concatClips(inputs: string[], output: string, opts?: ConcatOptio
   // Smooth dissolve transitions (xfade) instead of hard cuts. All clips are
   // rendered to the same 1080x1920 / 30fps / yuv420p in renderClip, so they can
   // be crossfaded directly. Each xfade overlaps by TRANSITION_MS.
-  // SEAMLESS STITCHING (owner Sep 17): default transition 800ms. RENDER #5 ADJUST
-  // (owner Oct 12 — "transition flash"): the old chain used an 800ms full DISSOLVE
-  // — a ~0.4s double-exposure ghost of the PREVIOUS photo bleeding into the next
-  // scene's first moments (what she saw flash at the scene-2 boundary). The fix is
-  // the transition TYPE, not the length: xfade=transition=fadeblack (measured —
-  // xfade 'fade' is a BLEND, min luma = the darker scene, no black dip: the same
-  // ghost as dissolve) dips through BLACK so the prior frame can never linger on
-  // the incoming scene. The 800ms default is preserved on purpose — it is deep-baked in the planner band math
-  // (DISSOLVE_OVERLAP_SECONDS / dissolveCompensatedSceneSum / normalizePlanTimeBudget
-  // and the 29.5–30.5s delivery; an assembly/planner 500/800 mismatch drifted every
-  // duration suite). The tpad clone-tail guard below still prevents any EOF black.
+  // SEAMLESS STITCHING (owner Sep 17): default transition 800ms.
+  // THE JOIN IS A CROSSFADE, NEVER A DIP THROUGH BLACK (owner, Nov 30 2026 — her real
+  // 15s Faceless render, project a8f11132). That render was assembled with
+  // `xfade=transition=fadeblack`, which fades the outgoing picture DOWN TO BLACK and
+  // the incoming one UP FROM BLACK: the finished 15.4s file carried 0.2s of black at
+  // BOTH joins (measured 5.33-5.57s and 10.03-10.23s), the QC gate blocked it, and she
+  // was told her video was not made. `fade` is a straight CROSSFADE — every frame of
+  // the join is a weighted average of the two pictures, which can never be darker than
+  // the darker of them — so two lit scenes cannot produce a black frame at a join.
+  // (Oct 12's "transition flash" was a ghost of the previous photo bleeding into the
+  // next scene; a black flash is the worse defect and the gate refuses it, so the
+  // crossfade is the join that ships.) The 800ms is preserved on purpose: it is
+  // deep-baked in the planner band math (DISSOLVE_OVERLAP_SECONDS /
+  // dissolveCompensatedSceneSum / normalizePlanTimeBudget and the 29.5-30.5s
+  // delivery; an assembly/planner 500/800 mismatch drifted every duration suite).
+  // The tpad clone-tail guard below still prevents any EOF black.
   // SCENE_TRANSITION_MS env remains the override.
   const DURATION_MS = process.env.SCENE_TRANSITION_MS ? Number(process.env.SCENE_TRANSITION_MS) : 800;
   const TR_MS = Math.min(DURATION_MS, 1000);
@@ -1107,10 +1115,10 @@ export function concatClips(inputs: string[], output: string, opts?: ConcatOptio
       // ORIGINAL probed durations stay exact AND the fade-out region always has
       // real frames to read — deterministic no-black at the boundary.
       offsetAcc = Math.max(0, seconds[0] - tr);
-      filter.push(`[v0p][v1p]xfade=transition=fadeblack:duration=${tr}:offset=${offsetAcc.toFixed(3)}[v1]`);
+      filter.push(`[v0p][v1p]xfade=transition=fade:duration=${tr}:offset=${offsetAcc.toFixed(3)}[v1]`);
       for (let i=2;i<inputs.length;i++){
         offsetAcc = Math.max(0, offsetAcc + seconds[i-1] - tr);
-        filter.push(`[v${i-1}][v${i}p]xfade=transition=fadeblack:duration=${tr}:offset=${offsetAcc.toFixed(3)}[v${i}]`);
+        filter.push(`[v${i-1}][v${i}p]xfade=transition=fade:duration=${tr}:offset=${offsetAcc.toFixed(3)}[v${i}]`);
       }
     }
     // ── AUDIO: carry each clip's narration through with acrossfade between
@@ -5907,7 +5915,7 @@ if (!skipGeneration) {
       // RENDER #7 ON-SCREEN OVERLAYS (owner ADJUST #2 — bullet points in writing on
       // screen + EmpireLaunchAI.com pinned at the bottom). OPT-IN via metadata
       // `onScreenOverlays` (normalized at creation); absent = concatClips output,
-      // zero re-encode. Applied AFTER assembly so the xfade/fadeblack/scheduler
+      // zero re-encode. Applied AFTER assembly so the crossfade/scheduler
       // mathematics stay untouched and the delivered video is THE overlaid file
       // (downstream QC + variant export + R2 upload all see it).
       let assembled = assembled0;

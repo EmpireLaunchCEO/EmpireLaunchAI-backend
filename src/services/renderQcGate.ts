@@ -88,6 +88,10 @@ export interface QcRepairStep {
   action: string;
   outcome: 'cleared' | 'failed';
   paid: boolean;
+  /** WHY the repair did not clear its flag — carried into `qcBlocked.repairs[]` so the
+   *  Operations report says more than "failed" (owner, Nov 30: a repair that only says
+   *  "failed" is a repair nobody can act on). */
+  reason?: string;
 }
 
 export interface QcRepairHooks {
@@ -361,6 +365,59 @@ function padFromEdgeFrame(file: string, seconds: number, where: 'head' | 'tail',
   ffmpegRun(args);
 }
 
+/** Measure the black runs in a file with the gate's OWN detector settings, so a
+ *  repair is judged by exactly the measurement that raised the flag. */
+function blackRunsOf(file: string): QcInterval[] {
+  return pairIntervals(detectorOutput(file, { vf: 'blackdetect=d=0.1:pix_th=0.10' }), 'black', probeSeconds(file));
+}
+
+/** RE-CUT THE JOIN — the free, deterministic repair for a black run in the MIDDLE of
+ *  the delivered file (owner, Nov 30 2026).
+ *
+ *  Her real 15s render was blocked by 0.2s of black at EACH scene join, and the ladder
+ *  answered with `rerender-scene-from-still` — the wrong repair (a join dip is not a
+ *  scene-content fault) that also changed nothing. A join that dips through black is a
+ *  CUT problem, so the fix is to cut the join again: keep the last good frame before
+ *  the black, crossfade it into the first good frame after it, and drop the black
+ *  frames. The picture never goes dark, the narration keeps its position, and the only
+ *  change to the length is the black that was removed (a crossfade, never a dip to
+ *  black, exactly like the assembly's own join).
+ *
+ *  Deterministic and free: ffmpeg on the delivered file, no model call. Every black run
+ *  is handled in one pass, bounded at 6 so a pathological file cannot loop. */
+function recutJoinWithoutBlack(file: string, work: string): string {
+  let current = file;
+  for (let pass = 0; pass < 6; pass++) {
+    const duration = probeSeconds(current);
+    const run = blackRunsOf(current).find((r) => r.startSec > 0.08 && r.endSec < duration - 0.08);
+    if (!run) return current;
+    const d = Math.max(0.05, run.endSec - run.startSec);
+    const out = path.join(work, `qc-recut-${pass}-${Date.now()}.mp4`);
+    // A: everything up to the first good frame, its tail cloned for the length of the
+    // blend so the crossfade has picture to fade FROM. B: from the first good frame
+    // after the black. offset = the black's start, so the blend covers exactly the
+    // frames that were black.
+    const graph = [
+      `[0:v]trim=start=0:end=${run.startSec.toFixed(3)},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${d.toFixed(3)}[va]`,
+      `[0:v]trim=start=${run.endSec.toFixed(3)},setpts=PTS-STARTPTS[vb]`,
+      `[va][vb]xfade=transition=fade:duration=${d.toFixed(3)}:offset=${run.startSec.toFixed(3)}[v]`,
+    ];
+    const args = ['-y', '-i', current, '-filter_complex'];
+    if (hasAudio(current)) {
+      graph.push(`[0:a]atrim=0:${run.startSec.toFixed(3)},asetpts=N/SR/TB,apad=pad_dur=${d.toFixed(3)}[aa]`);
+      graph.push(`[0:a]atrim=start=${run.endSec.toFixed(3)},asetpts=N/SR/TB[ab]`);
+      graph.push(`[aa][ab]acrossfade=d=${d.toFixed(3)}:c1=tri:c2=tri[a]`);
+      args.push(graph.join(';'), '-map', '[v]', '-map', '[a]', '-c:a', 'aac', '-b:a', '128k');
+    } else {
+      args.push(graph.join(';'), '-map', '[v]', '-an');
+    }
+    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-r', '30', '-movflags', '+faststart', out);
+    ffmpegRun(args);
+    current = out;
+  }
+  return current;
+}
+
 /** Replace a window of the picture with a SLOWLY MOVING version of the nearest good
  *  frame. Used where the black run is in the middle of a scene (the frame before it is
  *  the nearest good picture) and where a clip froze: the replacement moves, so it is
@@ -516,22 +573,17 @@ function ladderFor(flag: QcFlagName, report: DeliveredQcReport, input: QcGateInp
           },
         }];
       }
-      // A black run INSIDE a scene: re-render that scene's clip from its still (free —
-      // the still is on disk); with no re-render available the same window is replaced
-      // with a moving copy of the nearest good frame, which is cheaper still.
+      // A black run INSIDE the file is a JOIN that dips through black, not a scene that
+      // went wrong: the free, deterministic repair is to CUT THE JOIN AGAIN (crossfade
+      // the two sides over the black). Re-rendering the scene from its still was the
+      // old answer and it was wrong twice — it costs a scene render and a join dip is
+      // not scene content (it did not clear her Nov 30 video either). If the re-cut
+      // still leaves black, the ladder is out of free options and the video does not
+      // ship.
       return [{
-        action: 'rerender-scene-from-still',
+        action: 'recut-join-without-black',
         paid: false,
-        apply: async () => {
-          if (hooks.reRenderScene) {
-            const sceneNumber = sceneAtTime(input, first.startSec, report.duration);
-            const rebuilt = await hooks.reRenderScene(sceneNumber, 'black');
-            if (rebuilt && fs.existsSync(rebuilt)) return rebuilt;
-          }
-          const target = out('black-middle');
-          replaceIntervalWithMovingFrame(media, first, target, work);
-          return target;
-        },
+        apply: async () => recutJoinWithoutBlack(media, work),
       }];
     }
     case 'freeze_detected': {
@@ -691,8 +743,11 @@ export async function runRenderQcGate(input: QcGateInput): Promise<QcGateResult>
             trace(`qc_repair flag=${flag} action=${step.action} outcome=cleared`);
             break;
           }
+          error = error || `the file still measured ${flag} after the repair`;
         }
-        steps.push({ flag, action: step.action, outcome: 'failed', paid: step.paid });
+        // WHY IT FAILED, IN WORDS: a step that only says "failed" cannot be acted on —
+        // the Operations report carries the reason (owner, Nov 30).
+        steps.push({ flag, action: step.action, outcome: 'failed', paid: step.paid, reason: error || 'the repair produced nothing' });
         trace(`qc_repair flag=${flag} action=${step.action} outcome=failed${error ? ` reason="${error}"` : ''}`);
       }
       if (!cleared) exhausted.add(flag);
@@ -791,19 +846,22 @@ export function qcIssueSentences(flags: QcFlagName[]): string[] {
   return [...seen];
 }
 
-/** ONE question in her chat when a repaired video still cannot be delivered. */
+/** ONE question in her chat when a repaired video still cannot be delivered.
+ *  PLAIN WORDS ONLY (owner, Nov 30 2026): the first version said "I tried rerender
+ *  scene from still and it did not clear" — internal pipeline jargon, in her chat, about
+ *  her video. She gets what happened to her video and what she can choose, and nothing
+ *  about how the machine works. Never a money word (rule 19). */
 export function qcRefusalTurn(flags: QcFlagName[], steps: QcRepairStep[] = [], at?: string): RefusalTurn {
   const issues = qcIssueSentences(flags);
   const issue = issues.length ? issues.join(', and ') : 'the finished video did not pass its check';
   const question = 'Should I make it again from the same brief, or change the length or the voice first?';
   const options = ['Make it again from the same brief', 'Change the length', 'Change the voice'];
-  const tried = steps.filter((s) => s.outcome === 'failed').map((s) => s.action);
   const content = [
     `${issue.charAt(0).toUpperCase()}${issue.slice(1)}.`,
     NOT_MADE_SENTENCE,
-    tried.length ? `I tried ${tried.length === 1 ? tried[0].replace(/-/g, ' ') : 'a few fixes'} and it did not clear.` : '',
+    'I tried to fix it here first, but it still did not come out clean.',
     question,
-  ].filter(Boolean).join(' ').replace(/\.\./g, '.');
+  ].filter(Boolean).join(' ');
   return {
     ask: { issue, question, options, resolvable: true },
     turn: { role: 'assistant', content, kind: 'refusal-question', options, check: 'render-qc', at: at || new Date().toISOString() },
