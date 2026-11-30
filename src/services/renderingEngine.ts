@@ -265,19 +265,19 @@ export class RenderingEngine {
    * Generate a single image using GPT Image 2. For image_creation/image_editing.
    * Returns the local path to the generated PNG.
    */
-  async renderImage(prompt: string, userId?: string, inputImageUrl?: string, opts?: { size?: string; noText?: boolean }): Promise<{ success: boolean; imageUrl?: string; error?: string; sourceImage?: SourceImageOutcome }> {
+  async renderImage(prompt: string, userId?: string, inputImageUrl?: string, opts?: { size?: string; noText?: boolean; castReference?: string }): Promise<{ success: boolean; imageUrl?: string; error?: string; sourceImage?: SourceImageOutcome; castReference?: { used: boolean; reference: string } }> {
     const taskId = uuidv4().slice(0, 8);
     const workingDir = path.join(this.tempDir, `img_${taskId}`);
     fs.mkdirSync(workingDir, { recursive: true });
 
     try {
-      const { imagePath: localPath, sourceImage } = await this.generateSceneImage(prompt, workingDir, 0, 'high', inputImageUrl, opts);
+      const { imagePath: localPath, sourceImage, castReference } = await this.generateSceneImage(prompt, workingDir, 0, 'high', inputImageUrl, opts);
       let finalUrl = localPath;
       if (userId && r2Storage.isAvailable) {
         const r2 = await r2Storage.uploadLocalFile(localPath, userId, 'renders/images', 'image/png');
         finalUrl = r2.url || localPath;
       }
-      return { success: true, imageUrl: finalUrl, ...(sourceImage ? { sourceImage } : {}) };
+      return { success: true, imageUrl: finalUrl, ...(sourceImage ? { sourceImage } : {}), ...(castReference ? { castReference } : {}) };
     } catch (err: any) {
       console.error('[RenderingEngine] Image generation failed:', err.message);
       this.cleanupDir(workingDir);
@@ -290,7 +290,7 @@ export class RenderingEngine {
    * Calls POST /v1/images/generations with quality parameter (required).
    * Response: {data: [{b64_json: '...'}], output_format: 'png', size: '...'}
    */
-  private async generateSceneImage(prompt: string, outputDir: string, index: number, quality: string = 'high', inputImageUrl?: string, opts?: { size?: string; noText?: boolean }): Promise<{ imagePath: string; sourceImage?: SourceImageOutcome }> {
+  private async generateSceneImage(prompt: string, outputDir: string, index: number, quality: string = 'high', inputImageUrl?: string, opts?: { size?: string; noText?: boolean; castReference?: string }): Promise<{ imagePath: string; sourceImage?: SourceImageOutcome; castReference?: { used: boolean; reference: string } }> {
     const outputPath = path.join(outputDir, `scene_${index.toString().padStart(2, '0')}.png`);
     
     const apiKey = process.env.OPENAI_API_KEY;
@@ -309,13 +309,31 @@ export class RenderingEngine {
     // pipeline can persist it on the project (metadata.sourceImageUsed) and the
     // video that lost its photo stays identifiable after the fact.
     let sourceImage: SourceImageOutcome | undefined;
-    if (inputImageUrl) {
-      const reference = describeReferenceImage(inputImageUrl);
+    // THE CAST REFERENCE (owner, Nov 30): the anchor scene's picture, handed to every
+    // other scene's call so the SAME face, hair, clothes and room are drawn again.
+    // Words cannot carry an identity — this picture can, and it travels WITH the
+    // client's photo rather than instead of it (both are sent as edit inputs).
+    const castReference = opts?.castReference ? String(opts.castReference) : '';
+    let castOutcome: { used: boolean; reference: string } | undefined;
+    const references = [inputImageUrl, castReference || undefined].filter((r): r is string => Boolean(r));
+    if (references.length) {
+      const reference = describeReferenceImage(references[0]);
       try {
-        b64Json = await this.generateFromInputImage(inputImageUrl, opts?.noText ? appendSceneStillGuards(prompt) : prompt, quality, apiKey, opts?.size);
-        sourceImage = { used: true, reference };
-        console.log(`[RenderingEngine] Image generated via gpt-image-2 (input-image edit) reference=${reference}`);
+        b64Json = await this.generateFromInputImage(
+          references.length === 1 ? references[0] : references,
+          opts?.noText ? appendSceneStillGuards(prompt) : prompt, quality, apiKey, opts?.size,
+        );
+        sourceImage = inputImageUrl ? { used: true, reference } : undefined;
+        if (castReference) castOutcome = { used: true, reference: describeReferenceImage(castReference) };
+        console.log(`[RenderingEngine] Image generated via gpt-image-2 (input-image edit) reference=${reference}${castReference ? ` cast=${describeReferenceImage(castReference)}` : ''}`);
       } catch (inputErr: any) {
+        // A CAST REFERENCE THAT CANNOT BE APPLIED IS A FAILURE TO REPORT (owner, Nov 30):
+        // falling back to a text-only generation here would draw a STRANGER and the video
+        // would look continuous while showing a different person. Never a quiet drift.
+        if (castReference) {
+          console.error(`[RenderingEngine] CAST REFERENCE NOT APPLIED — reference=${describeReferenceImage(castReference)} error=${inputErr?.message || inputErr} — failing the scene instead of drawing a different person.`);
+          throw new Error(`the cast reference image could not be applied to this scene (${inputErr?.message || inputErr})`);
+        }
         // LOUD: name the reference AND the error. This used to be a one-line
         // console.warn that hid a TypeError on a bare filesystem path — the exact
         // bug that made every uploaded photo vanish from the finished video.
@@ -363,26 +381,31 @@ if (!b64Json) {
     await sharp(imageBuffer).png().toFile(outputPath);
 
     console.log(`[RenderingEngine] Scene ${index} image generated via gpt-image-2 (quality: ${quality})`);
-    return { imagePath: outputPath, sourceImage };
+    return { imagePath: outputPath, sourceImage, ...(castOutcome ? { castReference: castOutcome } : {}) };
   }
-  /** Drive gpt-image-2 from a user-uploaded image via the multipart edits endpoint. */
-  private async generateFromInputImage(inputImageUrl: string, prompt: string, quality: string, apiKey: string, size?: string): Promise<string> {
+  /** Drive gpt-image-2 from a user-uploaded image via the multipart edits endpoint.
+   *  Takes ONE reference or SEVERAL (the client's photo and the cast anchor): the
+   *  edits endpoint accepts an array of input images, sent as repeated `image` parts. */
+  private async generateFromInputImage(inputImageUrl: string | string[], prompt: string, quality: string, apiKey: string, size?: string): Promise<string> {
     // A client reference may be an http(s) URL, a data: URI, or a LOCAL PATH on
     // this container (what the upload endpoint returns). loadReferenceImageBytes
     // turns all three into real bytes; a bare path used to throw
     // `TypeError: Failed to parse URL` here and the photo was silently dropped.
-    const { bytes, mime, filename } = await loadReferenceImageBytes(inputImageUrl);
+    const refs = Array.isArray(inputImageUrl) ? inputImageUrl : [inputImageUrl];
     const form = new FormData();
     form.append('model', 'gpt-image-2');
     form.append('prompt', prompt);
     form.append('n', '1');
     form.append('quality', quality);
     if (size) form.append('size', size);
-    // Copy into a fresh ArrayBuffer: a Node Buffer's backing store is typed
-    // ArrayBufferLike (may be SharedArrayBuffer) and is not a valid BlobPart.
-    const imageArrayBuffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(imageArrayBuffer).set(bytes);
-    form.append('image', new Blob([imageArrayBuffer], { type: mime }), filename);
+    for (const ref of refs) {
+      const { bytes, mime, filename } = await loadReferenceImageBytes(ref);
+      // Copy into a fresh ArrayBuffer: a Node Buffer's backing store is typed
+      // ArrayBufferLike (may be SharedArrayBuffer) and is not a valid BlobPart.
+      const imageArrayBuffer = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(imageArrayBuffer).set(bytes);
+      form.append('image', new Blob([imageArrayBuffer], { type: mime }), filename);
+    }
     const response = await fetchWithRetryOnTimeout(fetch, 'https://api.openai.com/v1/images/edits', {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${apiKey}` },

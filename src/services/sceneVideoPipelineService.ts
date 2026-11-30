@@ -54,6 +54,11 @@ import { COST_PREFLIGHT_FAILED_CODE, photoFileName, runCostPreflight, type CostP
 import { applyAnswerToSelections, assembleVideoChat, buildPlannerConversationSection, buildRefusalAsk, chatMetadata, componentRefusalAsk, storedChatFromMetadata, type StoredVideoChat, type VideoChatTurn, type VideoSelections } from './videoChatTurns.js';
 // ONE RETRY, THEN ONE SPECIFIC QUESTION: the shared ladder the repair pass walks.
 import { retryThenAsk } from './retryThenAsk.js';
+// ONE OR TWO PEOPLE, THE SAME PEOPLE, IN EVERY SCENE (owner, Nov 30 2026): the plan
+// names the cast and the room, the anchor scene's still is rendered FIRST, and that
+// picture — not a sentence — is what every other scene's image call and the Veo call
+// are handed. Words cannot carry a face. See sceneCast.ts.
+import { buildPlannerCastSection, castPromptClause, parseCastPlan, parseStoredCast, planNamesAPerson, resolveCastForPlan, type CastRender, type SceneCast } from './sceneCast.js';
 import { beginRenderRun, clearPaidFailure, endRenderRun, notePaidFailure, paidCall, paidCallAllowed, paidFailureFor, PaidCallBlockedError } from './paidCallGate.js';
 import { usageService } from './usageService.js';
 // THE RENDER CHECKER STOPS A FLAGGED VIDEO — AND REPAIRS IT FIRST (owner, Nov 30).
@@ -1951,15 +1956,29 @@ export interface FacelessVeoElection {
   /** 'selection' = the length she picked; 'delivered' = the plan's own total. */
   budgetSource: 'selection' | 'delivered';
   budgetSeconds: number;
-  /** The scenes that move, with the take each one hosts and the score it won with. */
-  elected: Array<{ scene: number; seconds: number; score: number; reason: string }>;
+  /** The scenes that move, with the take each one hosts and the score it won with.
+   *  `source` says WHOSE call it was: 'plan' = the scene the planner named as the one
+   *  that should move, 'importance' = the scene the importance score elected. */
+  elected: Array<{ scene: number; seconds: number; score: number; reason: string; source: 'plan' | 'importance' }>;
+  /** The scene the PLAN said should move (owner, Nov 30), and whether it got its take. */
+  planScene?: number;
+  planSceneHonoured?: boolean;
+  /** Why the plan's scene did not move, when it did not. */
+  planSceneWhy?: string;
   /** Every scene that did NOT get a take, the score it lost with, and why. */
   passedOver: Array<{ scene: number; score: number; reason: string; why: string }>;
 }
 /** THE ONE ELECTION for Faceless motion: which scenes move, how many seconds each
  *  hosts, and why. `planFacelessVeoWindows` is built from this and the pipeline logs
  *  this same object, so the plan and the log can never disagree. Pure. */
-export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: number): FacelessVeoElection {
+export function electFacelessVeoScenes(
+  script: SceneScript[],
+  selectedSeconds?: number,
+  /** THE PLAN'S OWN CHOICE (owner, Nov 30: "GPT should make it known … which scene goes
+   *  to Veo"). Honoured when the scene can actually hold a take; the importance score
+   *  still elects everything else, and the log always says which was which. */
+  opts?: { planScene?: number },
+): FacelessVeoElection {
   const selection = Number(selectedSeconds);
   const hasSelection = Number.isFinite(selection) && selection > 0;
   // THE CLIENT'S SELECTION IS THE CONTRACT (owner brief, Nov 30 — defect C): the
@@ -1973,6 +1992,7 @@ export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: 
     budgetSeconds: 0,
     elected: [],
     passedOver: [],
+    ...(Number(opts?.planScene) > 0 ? { planScene: Number(opts?.planScene) } : {}),
   };
   if (!script.length) return empty;
   const dur = (s: SceneScript) => (Number.isFinite(s.duration) ? Number(s.duration) : 0);
@@ -1993,7 +2013,22 @@ export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: 
     return null;
   };
   const legal = ranked.filter((r) => unelectableWhy(r) === null);
-  const candidates = legal.slice(0, Math.max(0, Math.min(VEO_FACELESS_MOTION_CALLS, legal.length)));
+  // THE PLAN'S SCENE GOES FIRST — when it can hold a take at all. A scene whose still
+  // never rendered, or one too short for even a 4s clip, cannot: that is reported in
+  // `planSceneWhy` (and traced), never quietly swapped for a different beat.
+  const planScene = Number(opts?.planScene);
+  let planSceneWhy: string | undefined;
+  let ordered = legal;
+  if (Number.isFinite(planScene) && planScene > 0) {
+    const chosen = legal.find((r) => r.scene === planScene);
+    if (chosen) {
+      ordered = [chosen, ...legal.filter((r) => r.scene !== planScene)];
+    } else {
+      const inPlan = ranked.find((r) => r.scene === planScene);
+      planSceneWhy = inPlan ? (unelectableWhy(inPlan) ?? 'lower-score') : 'not-in-plan';
+    }
+  }
+  const candidates = ordered.slice(0, Math.max(0, Math.min(VEO_FACELESS_MOTION_CALLS, ordered.length)));
   const candidateScenes = new Set(candidates.map((c) => c.scene));
   const electedSet = new Set(candidateScenes);
   const slotSum = script.filter((s) => electedSet.has(s.sceneNumber)).reduce((a, s) => a + dur(s), 0);
@@ -2016,6 +2051,7 @@ export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: 
     seconds: seconds[i],
     score: c.score,
     reason: c.reason,
+    source: (Number.isFinite(planScene) && planScene > 0 && c.scene === planScene ? 'plan' : 'importance') as 'plan' | 'importance',
   }));
   const electedScenes = new Set(elected.map((e) => e.scene));
   const passedOver = ranked
@@ -2027,7 +2063,16 @@ export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: 
       why: unelectableWhy(r)
         ?? (candidateScenes.has(r.scene) ? 'budget-spent' : 'lower-score'),
     }));
-  return { requestedSeconds, budgetSource: hasSelection ? 'selection' : 'delivered', budgetSeconds: budget, elected, passedOver };
+  return {
+    requestedSeconds,
+    budgetSource: hasSelection ? 'selection' : 'delivered',
+    budgetSeconds: budget,
+    elected,
+    passedOver,
+    ...(Number.isFinite(planScene) && planScene > 0
+      ? { planScene, planSceneHonoured: elected.some((e) => e.scene === planScene), ...(planSceneWhy ? { planSceneWhy } : {}) }
+      : {}),
+  };
 }
 /** The largest legal (4|6|8) take plan that sums to AT MOST `budget` in at most
  *  `maxCalls` calls — i.e. the motion a plan of this length can actually show.
@@ -4394,13 +4439,16 @@ export function buildPlannerRequest(params: {
    *  turn, the question we asked and her answer. Context the plan must obey — never
    *  text to speak. Empty for a first launch, so that prompt is unchanged. */
   conversationSection?: string;
+  /** THE CAST SECTION (owner, Nov 30): the mandatory instruction that the plan names
+   *  one or two people plus the room, and which scene's picture defines them. */
+  castSection?: string;
 }): string {
   // CONTENT HYGIENE (owner Sep 28): narration is FINISHED COPY ONLY and
   // visualPrompts are IMAGERY ONLY. Shared by the Scene + Faceless planner so
   // both shapes carry the same anti-plan-speak directive.
   const finishedCopySection = '\n\nFINISHED COPY ONLY (mandatory): every narration value is the EXACT voiceover copy the viewer hears \u2014 polished, natural, customer-facing final copy. It must NEVER read like a plan or production note: no "Opening \u2014", no "Getting started:", no "Now it comes together", no "The payoff:", no "Call to action:", no "we\'ll walk you through", no "in this video", no "Scene N of M", no step-by-step recitals, no stage directions, no labels describing the video\'s own structure (hook/about/payoff/CTA), and never a transcript of the brief or conversation. Write the way a creator talks to an audience about the subject. Every narration value must be SHORT \u2014 at most ~15 words / ~120 characters, because each reads aloud in a ~6-second scene; never a multi-sentence paragraph. Every visualPrompt must describe IMAGERY ONLY \u2014 never ask the image model to render readable sentences, captions, plan text, or the prompt itself as on-screen text.' + buildTransformationPlannerRule();
-  const { cleanIdea, duration, sceneCount, perScene, constrain, toneHint, moodHint, srcHint, componentsSection, styleSection = '', timeBudgetSection, actionSection, avatarSection, dictation = '', conversationSection = '' } = params;
-  return `Create a JSON scene script using ONLY this clean creative brief: ${cleanIdea}. Do not narrate consultant dialogue, planning notes, questions, UI instructions, or chat history.${finishedCopySection} The final video is ${duration} seconds long, planned as exactly ${sceneCount} short scenes of about ${perScene} seconds each (the whole scenes array must sum to EXACTLY ${dissolveCompensatedSceneSum(duration, sceneCount).toFixed(1)}s — the ${Math.round(DISSOLVE_OVERLAP_SECONDS*1000)}ms xfades at each seam overlap adjacent scenes, so the DELIVERED file lands at exactly ${duration}s).${constrain}${toneHint}${moodHint}${srcHint}${conversationSection}\n\nSTORY ARC REQUIREMENT (mandatory)\n: because this is a longer video, the scenes MUST form a coherent multi-scene progression with ONE continuous subject (never random unrelated clips). Structure it as: the first ~25% establishes the hook/subject, the middle ~50% develops the subject and shows the transformation or key benefit, and the final ~25% delivers the payoff and a clear call-to-action. Each scene must ADVANCE the story from the previous one — do NOT repeat the opening scene multiple times. Keep the same subject, setting, and visual identity across every scene so the video feels continuous.${componentsSection}${styleSection}${timeBudgetSection}${actionSection}${avatarSection}\n\nUNIQUENESS REQUIREMENT (mandatory): every scene's visualPrompt must describe a DIFFERENT moment, action, camera angle, or stage of the story that moves it forward — a unique scene-specific visual. It is NOT acceptable to give multiple scenes the same visual with only a change of "variant"/"angle"/"color"; if scenes 1-3 look the same, you have failed. Each of the ${sceneCount} visualPrompt and narration values must be distinct from the others.${dictation}`;
+  const { cleanIdea, duration, sceneCount, perScene, constrain, toneHint, moodHint, srcHint, componentsSection, styleSection = '', timeBudgetSection, actionSection, avatarSection, dictation = '', conversationSection = '', castSection = '' } = params;
+  return `Create a JSON scene script using ONLY this clean creative brief: ${cleanIdea}. Do not narrate consultant dialogue, planning notes, questions, UI instructions, or chat history.${finishedCopySection} The final video is ${duration} seconds long, planned as exactly ${sceneCount} short scenes of about ${perScene} seconds each (the whole scenes array must sum to EXACTLY ${dissolveCompensatedSceneSum(duration, sceneCount).toFixed(1)}s — the ${Math.round(DISSOLVE_OVERLAP_SECONDS*1000)}ms xfades at each seam overlap adjacent scenes, so the DELIVERED file lands at exactly ${duration}s).${constrain}${toneHint}${moodHint}${srcHint}${conversationSection}${castSection}\n\nSTORY ARC REQUIREMENT (mandatory)\n: because this is a longer video, the scenes MUST form a coherent multi-scene progression with ONE continuous subject (never random unrelated clips). Structure it as: the first ~25% establishes the hook/subject, the middle ~50% develops the subject and shows the transformation or key benefit, and the final ~25% delivers the payoff and a clear call-to-action. Each scene must ADVANCE the story from the previous one — do NOT repeat the opening scene multiple times. Keep the same subject, setting, and visual identity across every scene so the video feels continuous.${componentsSection}${styleSection}${timeBudgetSection}${actionSection}${avatarSection}\n\nUNIQUENESS REQUIREMENT (mandatory): every scene's visualPrompt must describe a DIFFERENT moment, action, camera angle, or stage of the story that moves it forward — a unique scene-specific visual. It is NOT acceptable to give multiple scenes the same visual with only a change of "variant"/"angle"/"color"; if scenes 1-3 look the same, you have failed. Each of the ${sceneCount} visualPrompt and narration values must be distinct from the others.${dictation}`;
 }
 export class SceneVideoPipelineService {
   async createProject(input: VideoProjectInput): Promise<string> {
@@ -4636,7 +4684,7 @@ Your response must be ONLY that JSON object (no markdown fences, no commentary).
         const plannerBrief = (plannerEssence.internal || plannerEssence.degenerateFallback)
           ? finishedEssenceBrief(plannerEssence)
           : stripInstructionResidue(cleanIdea);
-        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection });
+        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection, castSection: buildPlannerCastSection() });
         // FIRST DOOR + SECOND DOOR. The planning call shares one model with the
         // router, whose system prompt asks for a classification object. Production
         // evidence (2026-10-11 a02014a3) shows the model answering with
@@ -4931,7 +4979,30 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // C): `duration` is the length she picked, already rounded to the second the
     // duration table is written in. The plan's own dissolve-compensated total is
     // NOT the contract — 15.4s and 14.4s are both "15 seconds" to her.
-    const facelessElection = mode === 'faceless' ? electFacelessVeoScenes(planned, duration) : null;
+    // THE CAST, DECIDED BY THE PLAN (owner, Nov 30 2026 — "GPT should make it known the
+    // one or 2 people need to be the same … which scene goes to Veo"). The plan names
+    // the person(s) and the room and marks the scene whose picture DEFINES them; the
+    // worker draws that scene first and hands its picture to every other scene's image
+    // call and to the Veo call. A plan that SHOWS a person but names no cast is refused
+    // here at $0 — a video whose person changes between scenes is the exact defect this
+    // is for, and words alone cannot hold a face.
+    const castPlan = parseCastPlan(generatedScript || {});
+    const castResolution = resolveCastForPlan(castPlan, planned);
+    const cast: SceneCast | null = castResolution.cast;
+    if (!cast && plannerOutcome.source === 'planner' && planNamesAPerson(planned)) {
+      plannerOutcome = {
+        ...plannerOutcome,
+        planned: false,
+        reason: 'planner-cast-missing',
+        detail: `the plan shows a person but ${castResolution.reason || 'named no cast'} — the same person has to be in every scene, and the plan has to say who that person is`,
+      };
+      trace(`planner_cast_missing project=${projectId} reason=${castResolution.reason || 'none'}`);
+    } else if (cast) {
+      trace(`cast_planned project=${projectId} characters=${cast.characters.length} anchor=${cast.anchorScene} motion=${cast.motionScene ?? 'none'} room="${cast.room.slice(0, 60)}"`);
+    }
+    const facelessElection = mode === 'faceless'
+      ? electFacelessVeoScenes(planned, duration, cast?.motionScene ? { planScene: cast.motionScene } : undefined)
+      : null;
     let spanPlans = mode === 'scene'
       ? capVeoMotionWindows(planned, planVeoSceneSpans(planned)).spans
       : planFacelessVeoSpans(planned, duration);
@@ -4956,7 +5027,10 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // beat and why they lost. A silent election is a lie of omission.
     if (facelessElection) {
       for (const e of facelessElection.elected) {
-        trace(`veo_election scene=${e.scene} seconds=${e.seconds} score=${e.score} reason=${e.reason}`);
+        trace(`veo_election scene=${e.scene} seconds=${e.seconds} score=${e.score} source=${e.source} reason=${e.reason}`);
+      }
+      if (facelessElection.planScene !== undefined) {
+        trace(`veo_election_plan project=${projectId} scene=${facelessElection.planScene} honoured=${facelessElection.planSceneHonoured === true}${facelessElection.planSceneWhy ? ` why=${facelessElection.planSceneWhy}` : ''} reason="${(cast?.motionReason || '').slice(0, 120)}"`);
       }
       trace(`veo_election_lost project=${projectId} requested=${facelessElection.requestedSeconds}s source=${facelessElection.budgetSource} budget=${facelessElection.budgetSeconds}s scenes=[${facelessElection.passedOver.map((p) => `${p.scene}:${p.score}:${p.why}:${p.reason}`).join(' | ')}]`);
     }
@@ -5256,7 +5330,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       componentsFailure,
       missingComponents: qc.missingComponents,
     });
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(photoRepairs.length?{repairs:{photoUrlRefreshed:{count:photoRepairs.length,clientMessage:'The link to your uploaded photo had expired, so I refreshed it and used your photo.',detail:photoRepairs.map(r=>`${r.from} -> ${r.to}`).join(' | ')}}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(photoRepairs.length?{repairs:{photoUrlRefreshed:{count:photoRepairs.length,clientMessage:'The link to your uploaded photo had expired, so I refreshed it and used your photo.',detail:photoRepairs.map(r=>`${r.from} -> ${r.to}`).join(' | ')}}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
@@ -5444,6 +5518,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // its failure policy is deliberately DIFFERENT from Scene's — see the pre-pass
     // catch below (fail SOFT: the still, stated, never a dead project).
     const mode = pmeta.mode === 'faceless' ? 'faceless' : 'scene';
+    // THE CAST THE PLAN NAMED (owner, Nov 30 2026) — read back from the project, so a
+    // resumed render or a single-scene regeneration draws the same person too.
+    const cast: SceneCast | null = parseStoredCast((pmeta as any).cast);
     const voice = pmeta.voice as 'female' | 'male' | 'none' | undefined;
     const tone = pmeta.tone as 'enthusiastic' | 'calm' | 'serious' | 'warm' | 'auto' | undefined;
     // MOOD REACHES THE VOICE (owner Nov 12): the picked mood must be HEARD, not
@@ -5476,6 +5553,50 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     const hasNarrationOverride = Array.isArray((pmeta.narrationOverride as any)?.script) && (pmeta.narrationOverride as any).script.length > 0;
     const voiceOpts: SceneAudioVoiceOpts = { allowPlanSpeak: hasNarrationOverride, allowLinkInBio: pmeta.linkInBioAllowed === true, brisk: hasNarrationOverride, mood, voiceId };
 if (!skipGeneration) {
+      // THE ANCHOR SCENE IS DRAWN FIRST (owner, Nov 30 2026 — "once it's created, it
+      // should relay that photo so that same person is in the other part that matters").
+      // The plan marks the scene whose still DEFINES the cast; it is rendered here,
+      // before any other still or take is bought, and its picture is then handed to
+      // every other scene's image call as a reference image and seeds the Veo call.
+      // If it cannot be drawn, the video STOPS: drawing the rest from words alone would
+      // put a different person in every scene, which is the defect this is for.
+      let castRef: CastRender | null = null;
+      if (cast) {
+        const anchorScene = scenes.find((sc: any) => sc.sceneNumber === cast.anchorScene);
+        try {
+          if (!anchorScene) throw new Error(`the plan's anchor scene ${cast.anchorScene} has no scene row`);
+          const anchorPath = await withDeadline(
+            this.renderCastAnchorStill(anchorScene, projectId, sourceImageTargetScenes.includes(cast.anchorScene) ? heroSource : undefined, userId, cast),
+            SCENE_DEADLINE_MS,
+            `Cast anchor still (scene ${cast.anchorScene})`,
+          );
+          castRef = { ...cast, anchorPath };
+          trace(`cast_anchor_ready project=${projectId} scene=${cast.anchorScene} characters=${cast.characters.length} still=${path.basename(anchorPath)}`);
+          // The path is stored so a resume / regeneration reuses the SAME face instead
+          // of drawing a new one.
+          try {
+            const [row] = await db.select().from(schema.videoProjects).where(eq(schema.videoProjects.id, projectId)).limit(1);
+            const meta = ((row?.metadata as any) || {});
+            await db.update(schema.videoProjects)
+              .set({ metadata: { ...meta, castAnchor: { sceneNumber: cast.anchorScene, path: anchorPath } }, updatedAt: new Date() })
+              .where(eq(schema.videoProjects.id, projectId));
+          } catch { /* best-effort: the run still has the path in memory */ }
+        } catch (anchorErr: any) {
+          const why = `The person in this video could not be established: ${anchorErr?.message || anchorErr}`;
+          trace(`cast_anchor_failed project=${projectId} scene=${cast.anchorScene} error=${anchorErr?.message || anchorErr} — no other scene is drawn, because a new person per scene is worse than no video`);
+          try {
+            await db.update(schema.videoProjects).set({
+              status: 'failed',
+              metadata: mergeCompletionMetadata(await liveProjectMetadata(projectId, pmeta), {
+                error: why,
+                castAnchorFailed: { sceneNumber: cast.anchorScene, error: String(anchorErr?.message || anchorErr) },
+              }),
+              updatedAt: new Date(),
+            }).where(eq(schema.videoProjects.id, projectId));
+          } catch { /* the throw below is the report */ }
+          throw new Error(why);
+        }
+      }
       // VEO SPAN PRE-PASS (owner Sep 18 — Sora → Veo Lite): generate ONE Veo call PER
       // motion WINDOW before the scene loop (Lite caps a call at 6s — enum 4|6|8), then
       // each motion scene consumes its own already-window-sliced take (veoWindowReady —
@@ -5510,7 +5631,7 @@ if (!skipGeneration) {
               // JOIN STEERING is Scene's join: Faceless dissolves (xfade) and never
               // reads a lastFrame, so it must not send one (defect A5).
               joinSteersLastFrame: mode !== 'faceless',
-            }),
+            }, castRef),
             veoPrepassDeadlineMs(),
             `Veo motion windows ${span.soraBlock}`,
           );
@@ -5588,7 +5709,7 @@ if (!skipGeneration) {
           const takePath = takeRegistry.get(scene.sceneNumber);
           // Only the placement target(s) get the uploaded photo — never every scene.
           const sceneSourceImage = sourceImageTargetScenes.includes(scene.sceneNumber) ? heroSource : undefined;
-          await withDeadline(this.processScene(scene, userId, voice, tone, sceneSourceImage, takePath, voiceOpts, mode), SCENE_DEADLINE_MS, `Scene ${scene.sceneNumber}`);
+          await withDeadline(this.processScene(scene, userId, voice, tone, sceneSourceImage, takePath, voiceOpts, mode, castRef), SCENE_DEADLINE_MS, `Scene ${scene.sceneNumber}`);
           return { status: 'fulfilled' as const };
         } catch (reason) {
           return { status: 'rejected' as const, reason };
@@ -6371,7 +6492,7 @@ if (!skipGeneration) {
       trace(`source_image_outcome_failed project=${projectId} error=${e?.message}`);
     }
   }
-  async processScene(scene:any,userId:string,voice?: 'female'|'male'|'none',tone?: 'enthusiastic'|'calm'|'serious'|'warm'|'auto',sourceImage?: string,spanTakePath?: string,voiceOpts?: SceneAudioVoiceOpts,mode?: 'faceless'|'scene'):Promise<void> {
+  async processScene(scene:any,userId:string,voice?: 'female'|'male'|'none',tone?: 'enthusiastic'|'calm'|'serious'|'warm'|'auto',sourceImage?: string,spanTakePath?: string,voiceOpts?: SceneAudioVoiceOpts,mode?: 'faceless'|'scene',cast?: CastRender | null):Promise<void> {
     trace(`scene_start id=${scene.id} number=${scene.sceneNumber}`); await db.update(schema.videoScenes).set({status:'generating',updatedAt:new Date()}).where(eq(schema.videoScenes.id,scene.id));
     try { let localPath:string; let mime='video/mp4';
       // Did the client's uploaded photo actually drive this scene's still? Recorded
@@ -6385,7 +6506,14 @@ if (!skipGeneration) {
       // strongly into the prompt so the subject is derived from it.
       // THE TREATMENT IS PART OF THE INSTRUCTION (owner Nov 11): a 'blurred-backdrop'
       // placement is a plate BEHIND the subject, never the subject itself.
-      const subjectPrompt = buildSceneImagePrompt(scene.visualPrompt, sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined, sourceImageTreatmentForScene(scene));
+      // THE CAST TRAVELS WITH THE INSTRUCTION: the plan's person(s) and room in words,
+      // and — for every scene but the anchor — the anchor's PICTURE as a reference image.
+      // The picture is the mechanism; the words keep the model pointed at it.
+      const castReference = cast && cast.anchorPath && scene.sceneNumber !== cast.anchorScene && fs.existsSync(cast.anchorPath)
+        ? cast.anchorPath
+        : undefined;
+      const subjectPrompt = buildSceneImagePrompt(scene.visualPrompt, sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined, sourceImageTreatmentForScene(scene))
+        + castPromptClause(cast, scene.sceneNumber, Boolean(castReference));
       // FACELESS FAIL-SOFT (owner, Nov 10): a Faceless motion window whose take
       // never arrived renders its STILL instead of failing the scene. The still is
       // the SAME designed frame the motion clip would have started from — it already
@@ -6395,6 +6523,12 @@ if (!skipGeneration) {
         && scene.visualType !== 'still'
         && shouldRenderStillInstead(scene, mode, spanTakePath);
       if(shouldRenderStillInstead(scene, mode, spanTakePath)){
+        if (cast && cast.anchorPath && scene.sceneNumber === cast.anchorScene && fs.existsSync(cast.anchorPath)) {
+          // THE ANCHOR'S OWN SCENE REUSES THE PICTURE THAT DEFINED THE CAST — it was
+          // drawn first (and paid for) so every other scene could reference it.
+          localPath = cast.anchorPath;
+          trace(`cast_anchor_reused id=${scene.id} number=${scene.sceneNumber}`);
+        } else
         // STILL RETRIEVABILITY (owner Nov 2): pass the userId so renderImage also
         // writes the still to R2. A render's scene-1 still is otherwise unreachable
         // after the run (temp/scene-assets lives inside the container), which makes
@@ -6424,7 +6558,8 @@ if (!skipGeneration) {
             localPath = motionStill;
             trace(`scene_motion_still_reused id=${scene.id} number=${scene.sceneNumber} still=${motionStill}`);
           } else {
-            const result = await paidCall({ projectId: scene.projectId, kind: 'image' }, () => renderingEngine.renderImage(subjectPrompt, userId, sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined, { size: '1024x1792', noText: true }));
+            const result = await paidCall({ projectId: scene.projectId, kind: 'image' }, () => renderingEngine.renderImage(subjectPrompt, userId, sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined, { size: '1024x1792', noText: true, ...(castReference ? { castReference } : {}) }));
+            if (result.castReference) trace(`cast_reference_used id=${scene.id} number=${scene.sceneNumber} reference=${result.castReference.reference}`);
             sourceImageOutcome = result.sourceImage;
             if(!result.success||!result.imageUrl)throw new Error(result.error||'GPT Image 2 failed');
             localPath = await ensureLocalFile(result.imageUrl, `still image scene ${scene.sceneNumber}`);
@@ -6487,7 +6622,7 @@ else {
           let veoLastError: string | undefined;
           const legacySceneSeconds = Number.isFinite(scene.duration) ? scene.duration : VEO_CALL_SECONDS;
           const legacyBilledSeconds = nearestLegalVeoSeconds(legacySceneSeconds);
-          const legacyStillPath = await this.renderSceneStillForMotion(scene, scene.projectId, sourceImage);
+          const legacyStillPath = await this.renderSceneStillForMotion(scene, scene.projectId, sourceImage, undefined, cast);
           for (let attempt = 1; attempt <= VEO_WINDOW_MAX_ATTEMPTS; attempt++) {
             if (attempt > 1) {
               if (!isRetryableVeoFailure(veoLastError)) break;
@@ -6585,6 +6720,9 @@ else {
      *  - `joinSteersLastFrame`: whether THIS mode's join actually consumes a
      *    `lastFrame`. Faceless dissolves with xfade and never reads one (defect A5). */
     hooks: { onTake?: (sceneNumber: number, takePath: string) => void; joinSteersLastFrame?: boolean } = {},
+    /** THE CAST (owner, Nov 30): the anchor picture every window's still is drawn from,
+     *  so the Veo call's FIRST FRAME is the same person as every other scene. */
+    cast?: CastRender | null,
   ): Promise<Map<number, string>> {
     const takes = new Map<number, string>();
     const windows = span.windows ?? [];
@@ -6602,7 +6740,7 @@ else {
       }
       let p = stillPromises.get(sceneNumber);
       if (!p) {
-        p = this.renderSceneStillForMotion(scene, projectId, sourceImageFor?.(sceneNumber), userId);
+        p = this.renderSceneStillForMotion(scene, projectId, sourceImageFor?.(sceneNumber), userId, cast);
         stillPromises.set(sceneNumber, p);
       }
       return p;
@@ -6634,7 +6772,7 @@ else {
             ? undefined
             : await stillFor(nextWindow.sceneNumber);
           const takePath = await this.generateOneVeoWindow(
-            span, w, projectId, sceneKey, heroSource, scene, stillPath, lastFramePath, userId,
+            span, w, projectId, sceneKey, heroSource, scene, stillPath, lastFramePath, userId, cast,
           );
           // A1: land the take NOW — the span-level deadline must never be able to
           // discard a window that already finished.
@@ -6687,6 +6825,7 @@ else {
     stillPathArg?: string,
     lastFramePath?: string,
     userId?: string,
+    cast?: CastRender | null,
   ): Promise<string> {
     // A4: this call renders THIS window's beat at THIS window's real length — never
     // the span's "16-second single take" text, which described the other beat too.
@@ -6700,7 +6839,10 @@ else {
     // cannot be produced this throws LOUD — never a silent text-to-video downgrade.
     // The pre-pass resolves it (once per scene, shared with the previous clip's
     // lastFrame); the fallback keeps this method correct on its own.
-    const stillPath = stillPathArg || await this.renderSceneStillForMotion(scene, projectId, undefined, userId);
+    const stillPath = stillPathArg || await this.renderSceneStillForMotion(scene, projectId, undefined, userId, cast);
+    // THE TAKE'S FIRST FRAME IS THE CAST'S PICTURE (owner, Nov 30): the scene's still is
+    // drawn from the anchor reference, and the anchor scene's own still IS the reference.
+    trace(`veo_first_frame project=${projectId} ${sceneKey} still=${path.basename(String(stillPath || 'none'))} cast=${cast ? (scene?.sceneNumber === cast.anchorScene ? 'anchor' : 'anchored') : 'none'}`);
     let persistedOp: string | undefined = await this.loadVeoTakeOperation(projectId, sceneKey);
     let lastError: string | undefined;
     for (let attempt = 1; attempt <= VEO_WINDOW_MAX_ATTEMPTS; attempt++) {
@@ -6759,10 +6901,13 @@ else {
    *  with the client's uploaded photo as the reference subject. Cached on the scene
    *  metadata so a retry/regeneration never pays for the still twice, and so the
    *  record shows WHICH frame the motion began from. */
-  private async renderSceneStillForMotion(scene: any, projectId: string, sourceImage?: string, userId?: string): Promise<string> {
+  private async renderSceneStillForMotion(scene: any, projectId: string, sourceImage?: string, userId?: string, cast?: CastRender | null): Promise<string> {
     if (!scene) throw new Error('scene record missing — cannot render the still the motion clip must start from');
     const cached = String((scene.metadata as any)?.motionStillPath || '');
     if (cached && fs.existsSync(cached)) return cached;
+    // THE ANCHOR'S OWN STILL IS THE PICTURE THAT DEFINED THE CAST — it was drawn first
+    // (and paid for), so this scene reuses it rather than drawing a second face.
+    if (cast && cast.anchorPath && scene.sceneNumber === cast.anchorScene && fs.existsSync(cast.anchorPath)) return cast.anchorPath;
     const visualPrompt = String(scene.visualPrompt || '');
     const usableSource = sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined;
     let stillPath: string;
@@ -6774,12 +6919,16 @@ else {
       // as the userId, so a motion still was never uploaded to R2 and the frame a
       // Veo clip began from was unreachable after the run. Same call as the still
       // path, which has always passed it.
+      const castReference = cast && cast.anchorPath && scene.sceneNumber !== cast.anchorScene && fs.existsSync(cast.anchorPath)
+        ? cast.anchorPath
+        : undefined;
       const result = await paidCall({ projectId, kind: 'image' }, () => renderingEngine.renderImage(
-        buildSceneImagePrompt(visualPrompt, usableSource, sourceImageTreatmentForScene(scene)),
+        buildSceneImagePrompt(visualPrompt, usableSource, sourceImageTreatmentForScene(scene)) + castPromptClause(cast, scene.sceneNumber, Boolean(castReference)),
         userId,
         usableSource,
-        { size: '1024x1792', noText: true },
+        { size: '1024x1792', noText: true, ...(castReference ? { castReference } : {}) },
       ));
+      if (result.castReference) trace(`cast_reference_used project=${projectId} scene=${scene.sceneNumber} reference=${result.castReference.reference}`);
       sourceImageOutcome = result.sourceImage;
       if (!result.success || !result.imageUrl) throw new Error(result.error || 'GPT Image 2 failed for the motion still');
       stillPath = await ensureLocalFile(result.imageUrl, `motion still scene ${scene.sceneNumber}`);
@@ -6808,6 +6957,43 @@ else {
    *  project under metadata.motionCost so real motion spend is observable instead of
    *  inferred. Keyed BY WINDOW, so a retry or a resume of the same window can never
    *  double-count — a video that fails halfway reports exactly what it spent. */
+  /** DRAW THE ANCHOR SCENE FIRST (owner, Nov 30 2026). One paid still, drawn before
+   *  anything else is bought, and the picture every other scene is drawn from. No cast
+   *  reference is sent to it — it IS the reference — and the client's photo still reaches
+   *  it when the photo belongs to this scene. The still is cached on the scene row, so
+   *  the scene wave and the Veo pre-pass reuse it instead of paying twice. */
+  private async renderCastAnchorStill(scene: any, projectId: string, sourceImage: string | undefined, userId: string | undefined, cast: SceneCast): Promise<string> {
+    const visualPrompt = String(scene.visualPrompt || '');
+    if (isDirectImageUrl(visualPrompt)) {
+      throw new Error(`scene ${scene.sceneNumber} is a supplied picture, so it cannot define the cast`);
+    }
+    const usableSource = sourceImage && !isVideoUrl(sourceImage) ? sourceImage : undefined;
+    const prompt = buildSceneImagePrompt(visualPrompt, usableSource, sourceImageTreatmentForScene(scene))
+      + castPromptClause(cast, scene.sceneNumber, false);
+    const result = await paidCall({ projectId, kind: 'image' }, () => renderingEngine.renderImage(
+      prompt, userId, usableSource, { size: '1024x1792', noText: true },
+    ));
+    if (!result.success || !result.imageUrl) throw new Error(result.error || 'GPT Image 2 failed for the cast anchor still');
+    const stillPath = await ensureLocalFile(result.imageUrl, `cast anchor still scene ${scene.sceneNumber}`);
+    try {
+      const [row] = await db.select().from(schema.videoScenes).where(eq(schema.videoScenes.id, scene.id)).limit(1);
+      const meta = ((row?.metadata as any) || {});
+      await db.update(schema.videoScenes).set({
+        metadata: {
+          ...meta,
+          motionStillPath: stillPath,
+          castAnchorScene: scene.sceneNumber,
+          ...(result.sourceImage ? {
+            sourceImageUsed: result.sourceImage.used,
+            sourceImageReference: result.sourceImage.reference,
+            ...(result.sourceImage.reason ? { sourceImageSkippedReason: result.sourceImage.reason } : {}),
+          } : {}),
+        },
+        updatedAt: new Date(),
+      }).where(eq(schema.videoScenes.id, scene.id));
+    } catch { /* best-effort: the run still has the path in memory */ }
+    return stillPath;
+  }
   private async recordVeoCost(projectId: string, sceneKey: string, billedSeconds: number): Promise<void> {
     try {
       // MERGE, NEVER REPLACE (defect C3): serialised per project and re-read INSIDE
@@ -7055,6 +7241,13 @@ else {
     };
   }
   async regenerateScene(sceneId:string,userId:string) { const [scene]=await db.select().from(schema.videoScenes).where(eq(schema.videoScenes.id,sceneId)); if(!scene)return null; const project=await this.getProject(scene.projectId,userId); if(!project)return null; const pmeta=((project.project.metadata as any)||{});
+    // THE SAME PERSON ON A SINGLE-SCENE RE-RENDER (owner, Nov 30): the plan's cast and the
+    // anchor picture already drawn for this video are reused, so regenerating scene 3
+    // cannot quietly introduce a different face.
+    const regenCastPlan = parseStoredCast((pmeta as any).cast);
+    const regenCast: CastRender | null = regenCastPlan
+      ? { ...regenCastPlan, anchorPath: String((pmeta as any)?.castAnchor?.path || '') }
+      : null;
     // REGENERATION IS A PAID RENDER TOO (owner Nov 9 — the leak). Hiding the Scene box
     // closed new Scene projects but left this door open: a client holding an old Scene
     // project could still re-render one scene, which buys a still and a Veo window on a
@@ -7107,7 +7300,7 @@ else {
         }
       }
     }
-    await this.processScene(scene,userId,pmeta.voice,pmeta.tone,regenSourceImage,regenTakePath,{ allowPlanSpeak: Array.isArray((pmeta.narrationOverride as any)?.script) && (pmeta.narrationOverride as any).script.length > 0, allowLinkInBio: pmeta.linkInBioAllowed === true, brisk: Array.isArray((pmeta.narrationOverride as any)?.script) && (pmeta.narrationOverride as any).script.length > 0 },regenMode);
+    await this.processScene(scene,userId,pmeta.voice,pmeta.tone,regenSourceImage,regenTakePath,{ allowPlanSpeak: Array.isArray((pmeta.narrationOverride as any)?.script) && (pmeta.narrationOverride as any).script.length > 0, allowLinkInBio: pmeta.linkInBioAllowed === true, brisk: Array.isArray((pmeta.narrationOverride as any)?.script) && (pmeta.narrationOverride as any).script.length > 0 },regenMode,regenCast);
     if (heroSource) await this.recordSourceImageOutcome(scene.projectId, placementTargets, pmeta);
     // A REGENERATION NEVER FAILS THE PROJECT (defect A3). processProject(skipGeneration)
     // marks the project failed when any scene is not completed — so a regeneration that

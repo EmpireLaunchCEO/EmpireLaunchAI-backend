@@ -45,7 +45,9 @@ export type PlannerBypassReason =
   /** The call answered, but not with a plan (e.g. a router decision, empty text). */
   | 'planner-returned-no-plan'
   /** A plan came back but covered fewer scenes than the video needs. */
-  | 'planner-incomplete-plan';
+  | 'planner-incomplete-plan'
+  /** The plan shows a person but never says who they are (owner, Nov 30). */
+  | 'planner-cast-missing';
 
 /** Where the scene list actually came from. */
 export type PlannerSource = 'planner' | 'supplied-script' | 'template';
@@ -310,7 +312,9 @@ export function applyTemplateFill(
 export function plannerFailureNotice(outcome: PlannerOutcome): PlanningFailure {
   const why = outcome.reason === 'planner-call-failed'
     ? 'The step that writes your shot list could not be reached.'
-    : outcome.reason === 'planner-incomplete-plan'
+    : outcome.reason === 'planner-cast-missing'
+      ? "The shot list never said who is in the video. Your brief needs the same person in every scene, and words alone cannot hold a face — a plan that does not name them would have put a different person in each scene. We stopped instead."
+      : outcome.reason === 'planner-incomplete-plan'
       ? `The shot list came back short — it covered ${outcome.plannerScenes} of ${outcome.plannerScenes + outcome.templateScenes} scenes, so the rest would have been filled in with something generic instead of written for you. We stopped instead.`
       : "The step that writes your shot list answered, but it did not come back with a shot list we could use.";
   const message =
