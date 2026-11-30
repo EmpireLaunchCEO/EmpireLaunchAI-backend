@@ -23,6 +23,7 @@ import {
   type QcGateResult,
   type QcInterval,
 } from '../renderQcGate.js';
+import { concatClips } from '../sceneVideoPipelineService.js';
 
 const WORK = path.join(process.cwd(), 'temp', 'render-qc-gate-tests');
 const STILL = path.join(WORK, 'still.png');
@@ -348,4 +349,78 @@ test('the measurement reads the flags ffmpeg reports, not the ones it hoped for'
   assert.ok(report.flags.includes('no_audio'));
   assert.ok(report.flags.includes('delivered_length_out_of_band'));
   assert.equal(report.fps, 24);
+});
+
+// ── THE JOIN ITSELF: a scene join must never pass through black (owner, Nov 30 2026) ──
+// Her real 15s render was assembled with `xfade=transition=fadeblack` and carried 0.2s
+// of black at BOTH joins; the gate blocked it. These four tests pin the join, the
+// defect the old join produced, the free re-cut repair, and the words she is told.
+function fadeblackJoin(parts: string[], out: string): void {
+  ff(['-i', parts[0], '-i', parts[1], '-i', parts[2], '-filter_complex',
+    '[0:v][1:v]xfade=transition=fadeblack:duration=0.8:offset=1.2[v1];[v1][2:v]xfade=transition=fadeblack:duration=0.8:offset=2.4[v]',
+    '-map', '[v]', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', '-an', out]);
+}
+
+test('the production join puts NO black at any scene join', async () => {
+  setup();
+  const parts = differentShots('prodjoin', 2);
+  const file = path.join(WORK, 'joined-production.mp4');
+  await concatClips(parts, file, {});
+  assert.equal(blackCount(file), 0, 'the crossfade join must never dip through black');
+  const seconds = durationOf(file);
+  const report = measureDelivered(file, { allowSilent: true, cutAllowance: 2, selectedSeconds: seconds, band: { min: seconds - 0.5, max: seconds + 0.5 } });
+  assert.equal(report.flags.includes('black_frame_detected'), false, `flags: ${report.flags.join(',')}`);
+});
+
+test('the check can fail: the old fadeblack join measures black at every join', () => {
+  setup();
+  const parts = differentShots('oldjoin', 2);
+  const file = path.join(WORK, 'joined-fadeblack.mp4');
+  fadeblackJoin(parts, file);
+  assert.ok(blackCount(file) >= 2, `the fadeblack join is the defect this suite must be able to SEE (measured ${blackCount(file)})`);
+});
+
+test('black at a join is repaired by re-cutting the join — free, no scene render', async () => {
+  setup();
+  const parts = differentShots('recut', 2);
+  const file = path.join(WORK, 'blocked-black.mp4');
+  fadeblackJoin(parts, file);
+  const seconds = durationOf(file);
+  assert.ok(blackCount(file) >= 2, 'fixture must start blocked');
+
+  const result = await gate(file, {
+    voiceChosen: false, matchCutJoins: 2,
+    selectedSeconds: seconds, band: { min: seconds - 0.6, max: seconds + 0.6 },
+  });
+
+  assert.equal(result.delivered, true, `the re-cut must clear the black (flags: ${result.report.flags.join(',')})`);
+  const blackSteps = result.steps.filter((s) => s.flag === 'black_frame_detected');
+  assert.equal(blackSteps[0]?.action, 'recut-join-without-black');
+  assert.equal(blackSteps[0]?.outcome, 'cleared');
+  assert.equal(blackSteps[0]?.paid, false, 'a join re-cut costs nothing');
+  assert.equal(result.steps.some((s) => s.action === 'rerender-scene-from-still'), false, 'a join dip is not a scene fault');
+  assert.equal(blackCount(result.media), 0, 'the DELIVERED FILE must measure zero black runs');
+});
+
+test('a failed repair says why, and the question she is asked speaks plainly', async () => {
+  setup();
+  const parts = differentShots('hardcut', 2);
+  const file = path.join(WORK, 'hardcut-blocked.mp4');
+  concatFiles(parts, file); // no transition at all → hard cuts beyond the planned joins
+  const seconds = durationOf(file);
+
+  const result = await gate(file, {
+    voiceChosen: false, matchCutJoins: 1,
+    selectedSeconds: seconds, band: { min: seconds - 0.5, max: seconds + 0.5 },
+  });
+
+  assert.equal(result.delivered, false, 'an unrepaired flag must not ship');
+  const failed = result.steps.filter((s) => s.outcome === 'failed');
+  assert.ok(failed.length > 0, 'a blocked video records the repair that failed');
+  assert.ok((failed[0].reason || '').length > 5, `a failed repair must carry its reason, got "${failed[0].reason}"`);
+  const text = String(result.refusal?.turn.content || '');
+  for (const jargon of ['rerender', 'fadeblack', 'black_frame', 'qc_', 'flag', 'probe', 'repair']) {
+    assert.equal(text.toLowerCase().includes(jargon), false, `the chat question must not speak pipeline ("${jargon}"): ${text}`);
+  }
+  assert.equal(/money|cost|charge|price|\$/i.test(text), false, `never money: ${text}`);
 });
