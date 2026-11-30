@@ -59,6 +59,19 @@ import { retryThenAsk } from './retryThenAsk.js';
 // picture — not a sentence — is what every other scene's image call and the Veo call
 // are handed. Words cannot carry a face. See sceneCast.ts.
 import { buildPlannerCastSection, castPromptClause, parseCastPlan, parseStoredCast, planNamesAPerson, resolveCastForPlan, type CastRender, type SceneCast } from './sceneCast.js';
+import {
+  SINGLE_FRAME_CLAUSE,
+  SINGLE_SHOT_CLAUSE,
+  applySingleFramePlan,
+  buildPlannerSingleFrameSection,
+  collapseToSingleMoment,
+  extractVisualMedium,
+  inspectStillFrame,
+  singleFrameClientMessage,
+  styleVerdict,
+  type StillFrameReport,
+  type VisualMedium,
+} from './sceneSingleFrame.js';
 import { beginRenderRun, clearPaidFailure, endRenderRun, notePaidFailure, paidCall, paidCallAllowed, paidFailureFor, PaidCallBlockedError } from './paidCallGate.js';
 import { usageService } from './usageService.js';
 // THE RENDER CHECKER STOPS A FLAGGED VIDEO — AND REPAIRS IT FIRST (owner, Nov 30).
@@ -1716,11 +1729,15 @@ export function buildWindowPrompt(
   blockPrompt?: string,
 ): string {
   const seconds = Number.isFinite(w.motionSeconds) && w.motionSeconds > 0 ? Math.round(w.motionSeconds) : VEO_CALL_SECONDS;
-  const beat = String(scene?.visualPrompt || '').trim();
+  // ONE MOMENT FOR THE TAKE TOO (owner, Nov 30): the Veo prompt embeds the scene's beat
+  // verbatim, so a multi-beat beat reached Veo and it drew the before/after as a SPLIT
+  // SCREEN. The same collapse the still path uses runs here, so one scene = one moment
+  // on both providers.
+  const beat = collapseToSingleMoment(String(scene?.visualPrompt || '')).prompt.trim();
   const head = beat
     ? `Render ONE ${seconds}-second single take of ONE beat: ${beat}`
     : `Render ONE ${seconds}-second single take of ONE beat`;
-  const tail = 'No cuts, no scene changes, one fluid unbroken camera move, same subject throughout.';
+  const tail = 'No cuts, no scene changes, one fluid unbroken camera move, same subject throughout. ' + SINGLE_SHOT_CLAUSE;
   const block = String(blockPrompt || '').trim();
   return [head + '.', tail, block].filter(Boolean).join(' ');
 }
@@ -2294,7 +2311,12 @@ export function isDirectImageUrl(value: string): boolean {
  *  Veo for that scene. Exported so a fixture can assert on the prompt that
  *  actually goes out (design principle 13) rather than on an intermediate. */
 export function buildSceneImagePrompt(visualPrompt: string, sourceImage?: string, treatment?: SourceImageTreatment): string {
-  return withSourceSubject(visualPrompt, sourceImage, treatment);
+  // ONE FRAME, ONE MOMENT (owner, Nov 30): a planner-shaped multi-beat prompt ("…taps
+  // generate, then a progress ring spins. Quick montage within the phone…") is reduced
+  // to the single moment it is really about, and the call carries the single-frame
+  // instruction — no collage, no panels, no split screen, no lettering.
+  const single = collapseToSingleMoment(visualPrompt);
+  return `${withSourceSubject(single.prompt, sourceImage, treatment)} — ${SINGLE_FRAME_CLAUSE}`;
 }
 function withSourceSubject(prompt: string, sourceImage?: string, treatment?: SourceImageTreatment): string {
   if (!sourceImage) return prompt;
@@ -4450,13 +4472,16 @@ export function buildPlannerRequest(params: {
   /** THE CAST SECTION (owner, Nov 30): the mandatory instruction that the plan names
    *  one or two people plus the room, and which scene's picture defines them. */
   castSection?: string;
+  /** ONE FRAME PER SCENE (owner, Nov 30): a scene describes ONE moment. Multi-beat
+   *  prompts are exactly what the image model drew as a storyboard collage. */
+  frameSection?: string;
 }): string {
   // CONTENT HYGIENE (owner Sep 28): narration is FINISHED COPY ONLY and
   // visualPrompts are IMAGERY ONLY. Shared by the Scene + Faceless planner so
   // both shapes carry the same anti-plan-speak directive.
   const finishedCopySection = '\n\nFINISHED COPY ONLY (mandatory): every narration value is the EXACT voiceover copy the viewer hears \u2014 polished, natural, customer-facing final copy. It must NEVER read like a plan or production note: no "Opening \u2014", no "Getting started:", no "Now it comes together", no "The payoff:", no "Call to action:", no "we\'ll walk you through", no "in this video", no "Scene N of M", no step-by-step recitals, no stage directions, no labels describing the video\'s own structure (hook/about/payoff/CTA), and never a transcript of the brief or conversation. Write the way a creator talks to an audience about the subject. Every narration value must be SHORT \u2014 at most ~15 words / ~120 characters, because each reads aloud in a ~6-second scene; never a multi-sentence paragraph. Every visualPrompt must describe IMAGERY ONLY \u2014 never ask the image model to render readable sentences, captions, plan text, or the prompt itself as on-screen text.' + buildTransformationPlannerRule();
-  const { cleanIdea, duration, sceneCount, perScene, constrain, toneHint, moodHint, srcHint, componentsSection, styleSection = '', timeBudgetSection, actionSection, avatarSection, dictation = '', conversationSection = '', castSection = '' } = params;
-  return `Create a JSON scene script using ONLY this clean creative brief: ${cleanIdea}. Do not narrate consultant dialogue, planning notes, questions, UI instructions, or chat history.${finishedCopySection} The final video is ${duration} seconds long, planned as exactly ${sceneCount} short scenes of about ${perScene} seconds each (the whole scenes array must sum to EXACTLY ${dissolveCompensatedSceneSum(duration, sceneCount).toFixed(1)}s — the ${Math.round(DISSOLVE_OVERLAP_SECONDS*1000)}ms xfades at each seam overlap adjacent scenes, so the DELIVERED file lands at exactly ${duration}s).${constrain}${toneHint}${moodHint}${srcHint}${conversationSection}${castSection}\n\nSTORY ARC REQUIREMENT (mandatory)\n: because this is a longer video, the scenes MUST form a coherent multi-scene progression with ONE continuous subject (never random unrelated clips). Structure it as: the first ~25% establishes the hook/subject, the middle ~50% develops the subject and shows the transformation or key benefit, and the final ~25% delivers the payoff and a clear call-to-action. Each scene must ADVANCE the story from the previous one — do NOT repeat the opening scene multiple times. Keep the same subject, setting, and visual identity across every scene so the video feels continuous.${componentsSection}${styleSection}${timeBudgetSection}${actionSection}${avatarSection}\n\nUNIQUENESS REQUIREMENT (mandatory): every scene's visualPrompt must describe a DIFFERENT moment, action, camera angle, or stage of the story that moves it forward — a unique scene-specific visual. It is NOT acceptable to give multiple scenes the same visual with only a change of "variant"/"angle"/"color"; if scenes 1-3 look the same, you have failed. Each of the ${sceneCount} visualPrompt and narration values must be distinct from the others.${dictation}`;
+  const { cleanIdea, duration, sceneCount, perScene, constrain, toneHint, moodHint, srcHint, componentsSection, styleSection = '', timeBudgetSection, actionSection, avatarSection, dictation = '', conversationSection = '', castSection = '', frameSection = '' } = params;
+  return `Create a JSON scene script using ONLY this clean creative brief: ${cleanIdea}. Do not narrate consultant dialogue, planning notes, questions, UI instructions, or chat history.${finishedCopySection} The final video is ${duration} seconds long, planned as exactly ${sceneCount} short scenes of about ${perScene} seconds each (the whole scenes array must sum to EXACTLY ${dissolveCompensatedSceneSum(duration, sceneCount).toFixed(1)}s — the ${Math.round(DISSOLVE_OVERLAP_SECONDS*1000)}ms xfades at each seam overlap adjacent scenes, so the DELIVERED file lands at exactly ${duration}s).${constrain}${toneHint}${moodHint}${srcHint}${conversationSection}${castSection}${frameSection}\n\nSTORY ARC REQUIREMENT (mandatory)\n: because this is a longer video, the scenes MUST form a coherent multi-scene progression with ONE continuous subject (never random unrelated clips). Structure it as: the first ~25% establishes the hook/subject, the middle ~50% develops the subject and shows the transformation or key benefit, and the final ~25% delivers the payoff and a clear call-to-action. Each scene must ADVANCE the story from the previous one — do NOT repeat the opening scene multiple times. Keep the same subject, setting, and visual identity across every scene so the video feels continuous.${componentsSection}${styleSection}${timeBudgetSection}${actionSection}${avatarSection}\n\nUNIQUENESS REQUIREMENT (mandatory): every scene's visualPrompt must describe a DIFFERENT moment, action, camera angle, or stage of the story that moves it forward — a unique scene-specific visual. It is NOT acceptable to give multiple scenes the same visual with only a change of "variant"/"angle"/"color"; if scenes 1-3 look the same, you have failed. Each of the ${sceneCount} visualPrompt and narration values must be distinct from the others.${dictation}`;
 }
 export class SceneVideoPipelineService {
   async createProject(input: VideoProjectInput): Promise<string> {
@@ -4692,7 +4717,7 @@ Your response must be ONLY that JSON object (no markdown fences, no commentary).
         const plannerBrief = (plannerEssence.internal || plannerEssence.degenerateFallback)
           ? finishedEssenceBrief(plannerEssence)
           : stripInstructionResidue(cleanIdea);
-        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection, castSection: buildPlannerCastSection() });
+        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection, castSection: buildPlannerCastSection(), frameSection: buildPlannerSingleFrameSection() });
         // FIRST DOOR + SECOND DOOR. The planning call shares one model with the
         // router, whose system prompt asks for a classification object. Production
         // evidence (2026-10-11 a02014a3) shows the model answering with
@@ -5220,6 +5245,22 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     if (sourceImagePlacementMeta && hasUploadedPhoto) {
       trace(`source_image_projected project=${projectId} mode=${sourceImagePlacementMeta.mode} scenes=[${Object.keys(sceneSourceImageMeta).join(',')}]`);
     }
+    // ── ONE FRAME PER SCENE, ONE MEDIUM ON EVERY SCENE (owner, Nov 30) ────────────
+    // Her real 15s render came back as collages because the planner writes multi-BEAT
+    // prompts for a single still ("…taps a bright generate button, then a fast animated
+    // progress ring spins. Quick montage within the phone…") — a still cannot show a
+    // sequence, so the image model drew each beat as its own panel. And the medium
+    // ("Stylized 2D illustration animation") lived in SCENE 1's prompt only, so scenes 2
+    // and 3 were asked for no medium at all and came back photoreal.
+    // Both are fixed here, on the FINAL plan, after every other visual pass and before
+    // anything is persisted or bought — and what was dropped is recorded, never silent.
+    const singleFrameMeta = applySingleFramePlan(planned, input.style);
+    if (singleFrameMeta.medium) {
+      trace(`visual_medium_declared project=${projectId} text="${singleFrameMeta.medium.text}" family=${singleFrameMeta.medium.family} source=${singleFrameMeta.medium.source}`);
+    }
+    for (const s of singleFrameMeta.scenes) {
+      if (s.collapsed) trace(`scene_one_moment project=${projectId} scene=${s.sceneNumber} dropped=${s.droppedBeats.length} why=${s.reasons.join('; ')}`);
+    }
     // Re-run QC against the FINAL sanitized plan so the persisted audit reflects
     // what is actually stored (narration carries the benefits; visuals carry none).
     qc = runPlanQC(planned, inventory, componentAssignments);
@@ -5338,7 +5379,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       componentsFailure,
       missingComponents: qc.missingComponents,
     });
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(photoRepairs.length?{repairs:{photoUrlRefreshed:{count:photoRepairs.length,clientMessage:'The link to your uploaded photo had expired, so I refreshed it and used your photo.',detail:photoRepairs.map(r=>`${r.from} -> ${r.to}`).join(' | ')}}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(photoRepairs.length?{repairs:{photoUrlRefreshed:{count:photoRepairs.length,clientMessage:'The link to your uploaded photo had expired, so I refreshed it and used your photo.',detail:photoRepairs.map(r=>`${r.from} -> ${r.to}`).join(' | ')}}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
@@ -6571,6 +6612,8 @@ if (!skipGeneration) {
             sourceImageOutcome = result.sourceImage;
             if(!result.success||!result.imageUrl)throw new Error(result.error||'GPT Image 2 failed');
             localPath = await ensureLocalFile(result.imageUrl, `still image scene ${scene.sceneNumber}`);
+            // ONE PICTURE, NOT A STORYBOARD — measured before the still is used.
+            await this.assertSingleFrameStill(localPath, scene, scene.projectId);
           }
         }
         mime='image/png';
@@ -6640,7 +6683,7 @@ else {
             }
             sceneVeoOperation = (scene.metadata as any)?.veoJob?.operation ?? sceneVeoOperation;
             const veoResult = await paidCall({ projectId: scene.projectId, kind: 'veo' }, () => veoVideoService.generateSceneVideo({
-              prompt: `${subjectPrompt} — One continuous single take of this scene's content: no cuts, no scene changes, one fluid motion sequence, same subject throughout.`,
+              prompt: `${subjectPrompt} — One continuous single take of this scene's content: no cuts, no scene changes, one fluid motion sequence, same subject throughout. ${SINGLE_SHOT_CLAUSE}`,
               sceneKey: `scene${scene.sceneNumber}`,
               existingOperationName: sceneVeoOperation, // exactly-once: never re-POST a known op
               onOperationCreated: (operation) => {
@@ -6903,6 +6946,68 @@ else {
     // retired" apart. The old throw dropped the underlying error entirely.
     throw new Error(`Veo window ${sceneKey} failed after ${VEO_WINDOW_MAX_ATTEMPTS} attempt(s): ${lastError || 'no error detail'}`);
   }
+  /** THE CHECK THAT CAN FAIL (owner, Nov 30 — brief item 5): a delivered still must be
+   *  ONE picture. A storyboard gutter is measurable: a near-uniform line sitting on a
+   *  panel-grid fraction of the frame (1/4, 1/3, 1/2, 2/3, 3/4) that stands far above the
+   *  frame's own edge energy and separates two sides by a real brightness step. All three
+   *  of her real assets measure as panels; a single photograph does not.
+   *
+   *  A rejection is recorded on the scene AND on the project (the log says what was
+   *  rejected and why) and fails the scene with a plain-words question for the client —
+   *  it never reaches the assembly. A measurement that cannot run never refuses a video
+   *  (that would refuse one for our own tooling) but is never silent either. */
+  private async assertSingleFrameStill(stillPath: string, scene: any, projectId: string): Promise<void> {
+    const sceneNumber = Number(scene?.sceneNumber) || 0;
+    let report: StillFrameReport;
+    try {
+      report = await inspectStillFrame(stillPath);
+    } catch (e: any) {
+      trace(`still_frame_unmeasured project=${projectId} scene=${sceneNumber} error=${e?.message}`);
+      return;
+    }
+    const medium = extractVisualMedium([String(scene?.visualPrompt || '')]);
+    const style = styleVerdict(medium, report);
+    const ok = report.ok && style.ok;
+    const reason = !report.ok ? report.reason : style.reason;
+    const record = {
+      ok,
+      seams: report.seams,
+      flatRatio: report.flatRatio,
+      ...(medium ? { medium: medium.text, mediumFamily: medium.family } : {}),
+      ...(reason ? { reason } : {}),
+    };
+    try {
+      const meta = await liveSceneMetadata(scene.id, {});
+      await db.update(schema.videoScenes).set({
+        metadata: { ...meta, singleFrame: record },
+        updatedAt: new Date(),
+      }).where(eq(schema.videoScenes.id, scene.id));
+    } catch { /* best-effort: the trace below is the record of record */ }
+    if (ok) {
+      trace(`still_one_frame project=${projectId} scene=${sceneNumber} flat=${report.flatRatio} medium=${medium?.family ?? 'none'}`);
+      return;
+    }
+    trace(`still_rejected project=${projectId} scene=${sceneNumber} reason=${reason}`);
+    const clientMessage = singleFrameClientMessage(sceneNumber);
+    try {
+      await withProjectMetadataLock(projectId, async () => {
+        const [row] = await db.select().from(schema.videoProjects).where(eq(schema.videoProjects.id, projectId)).limit(1);
+        if (!row) return;
+        const meta = ((row.metadata as any) || {});
+        const prev = Array.isArray(meta.singleFrameRejected) ? meta.singleFrameRejected : [];
+        await db.update(schema.videoProjects).set({
+          metadata: {
+            ...meta,
+            singleFrameRejected: [...prev, { sceneNumber, reason, seams: report.seams, flatRatio: report.flatRatio, clientMessage, at: new Date().toISOString() }],
+          },
+          updatedAt: new Date(),
+        }).where(eq(schema.videoProjects.id, projectId));
+      });
+    } catch { /* best-effort */ }
+    const err: any = new Error(`SCENE_NOT_ONE_FRAME scene ${sceneNumber}: ${reason}`);
+    err.clientMessage = clientMessage;
+    throw err;
+  }
   /** Render (or reuse) the scene's DESIGNED STILL — the frame the motion clip must
    *  begin from. Same rules as the still path in processScene: a direct image URL is
    *  used pixel-exact, otherwise gpt-image-2 draws it from the scene's visual prompt
@@ -6940,6 +7045,8 @@ else {
       sourceImageOutcome = result.sourceImage;
       if (!result.success || !result.imageUrl) throw new Error(result.error || 'GPT Image 2 failed for the motion still');
       stillPath = await ensureLocalFile(result.imageUrl, `motion still scene ${scene.sceneNumber}`);
+      // The Veo seed frame is measured too: a split screen here becomes a split-screen take.
+      await this.assertSingleFrameStill(stillPath, scene, projectId);
     }
     try {
       const [row] = await db.select().from(schema.videoScenes).where(eq(schema.videoScenes.id, scene.id)).limit(1);
@@ -6983,6 +7090,8 @@ else {
     ));
     if (!result.success || !result.imageUrl) throw new Error(result.error || 'GPT Image 2 failed for the cast anchor still');
     const stillPath = await ensureLocalFile(result.imageUrl, `cast anchor still scene ${scene.sceneNumber}`);
+    // The anchor DEFINES the cast for every other scene — it must be one picture first.
+    await this.assertSingleFrameStill(stillPath, scene, projectId);
     try {
       const [row] = await db.select().from(schema.videoScenes).where(eq(schema.videoScenes.id, scene.id)).limit(1);
       const meta = ((row?.metadata as any) || {});
