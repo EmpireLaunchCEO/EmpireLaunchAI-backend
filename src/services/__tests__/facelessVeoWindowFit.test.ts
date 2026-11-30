@@ -97,7 +97,8 @@ test('REAL 30s PLAN: each 8s take gets an 8s slot — nothing is trimmed away', 
   assert.deepEqual(spans[0].windows.map((w) => w.motionSeconds), [8, 8], 'two 8-second calls, 16s of paid motion');
 
   const motion = planned.filter((s) => s.visualType === 'motion');
-  assert.deepEqual(motion.map((s) => s.sceneNumber), [1, planned.length], 'the hook and the payoff move');
+  // ELECTED BY IMPORTANCE (owner brief, Nov 30): the hero shot and the payoff move.
+  assert.deepEqual(motion.map((s) => s.sceneNumber), [2, planned.length], 'the hero shot and the payoff move');
 
   let landed = 0;
   for (const scene of motion) {
@@ -119,9 +120,11 @@ test('REAL 30s PLAN: each 8s take gets an 8s slot — nothing is trimmed away', 
   }
 
   // The difference came out of the stills' slack, and it is reported.
+  // ELECTED BY IMPORTANCE (owner brief, Nov 30): the hero product shot (scene 2) and
+  // the payoff (scene 5) host the two takes; the hook (scene 1) is a still.
   assert.deepEqual(
     report.grown.map((g) => [g.sceneNumber, g.from, g.to]),
-    [[1, 7, 8], [5, 6, 8]],
+    [[2, 7, 8], [5, 6, 8]],
     'the two motion slots grew 7→8 and 6→8',
   );
   // The stills are 7, 7, 6 — two seconds of slack above the floor, one short of the
