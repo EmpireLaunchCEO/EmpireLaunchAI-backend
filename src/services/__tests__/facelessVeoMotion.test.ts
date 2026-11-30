@@ -7,8 +7,9 @@
  * WHAT THIS FILE PINS
  *   1. The target-SUM plan exists and is exactly 16s in two calls ([8, 8]), not the
  *      scene-shaped [6, 8] = 14s. Scene's own plan is unchanged.
- *   2. A 30s Faceless plan produces exactly TWO motion windows totalling 16s, the
- *      hook (first scene) and the payoff (last scene); every other scene is a still.
+ *   2. A 30s Faceless plan produces exactly TWO motion windows totalling 16s — the
+ *      payoff (CTA wording) and the hero product shot, elected by IMPORTANCE; every
+ *      other scene is a still.
  *   3. The election is deterministic from the NARRATION — a planner that types
  *      every scene "motion"/"sora" still gets exactly those two windows.
  *   4. THE BACKGROUND GATE: each Veo call is seeded with that scene's STILL, and the
@@ -124,7 +125,7 @@ test('TARGET SUM: 16 seconds is expressible — and it is exactly two 8-second c
 });
 
 // ═══ 2. A 30s FACELESS VIDEO: two motion windows, 16s, the rest stills ═══════
-test('FACELESS 30s: exactly TWO motion windows totalling 16s — hook + payoff, rest stills', () => {
+test('FACELESS 30s: exactly TWO motion windows totalling 16s — payoff + hero shot, rest stills', () => {
   const { planned, spans } = runFacelessPlan();
   assert.ok(planned.length >= 3, 'fixture: a real multi-scene plan');
   assert.equal(spans.length, 1, 'one span carries the windows (the shape the worker already reads)');
@@ -132,7 +133,10 @@ test('FACELESS 30s: exactly TWO motion windows totalling 16s — hook + payoff, 
   assert.equal(totalSeconds(spans), 16, 'TOTALLING 16s of paid motion');
   assert.deepEqual(spans[0].windows.map((w) => w.motionSeconds), [8, 8], 'two 8-second calls');
   const motion = planned.filter((s) => s.visualType === 'motion').map((s) => s.sceneNumber);
-  assert.deepEqual(motion, [1, planned.length], 'the HOOK (first scene) and the PAYOFF (last scene) move');
+  // ELECTED BY IMPORTANCE (owner brief, Nov 30): the payoff (CTA wording) and the hero
+  // product shot take the two 8s takes. The HOOK is only a tiebreak now, so scene 1 —
+  // the old position-only winner — is a still, which is the point of the fix.
+  assert.deepEqual(motion, [2, planned.length], 'the HERO product shot and the PAYOFF move');
   assert.equal(planned.filter((s) => s.visualType === 'still').length, planned.length - 2, 'everything else is a still');
   for (const s of planned) {
     if (s.visualType === 'motion') assert.equal(s.soraBlock, 0, 'a motion scene carries its span block');
@@ -151,8 +155,8 @@ test('FACELESS 30s: the planner does NOT choose the motion — a plan that types
   assert.equal(totalSeconds(spans), 16, 'and still 16s (never N calls of the planner\'s choosing)');
   assert.deepEqual(
     planned.filter((s) => s.visualType === 'motion').map((s) => s.sceneNumber),
-    [1, planned.length],
-    'hook + payoff, whatever the planner asked for',
+    [2, planned.length],
+    'the elected scenes, whatever the planner asked for',
   );
 });
 
@@ -405,8 +409,8 @@ test('WIRING: the four locks that kept Faceless still are removed', () => {
     'lock 1 gone: parseScenePlan no longer forces stills for Faceless');
   assert.ok(!/let spanPlans = mode === 'scene' \? capVeoMotionWindows\(planned, planVeoSceneSpans\(planned\)\)\.spans : \[\];/.test(SERVICE_SRC),
     'lock 3 gone: Faceless is not given an empty span plan');
-  assert.ok(/let spanPlans = mode === 'scene'\s*\n\s*\? capVeoMotionWindows\(planned, planVeoSceneSpans\(planned\)\)\.spans\s*\n\s*: planFacelessVeoSpans\(planned\);/.test(SERVICE_SRC),
-    'Faceless elects its own windows');
+  assert.ok(/let spanPlans = mode === 'scene'\s*\n\s*\? capVeoMotionWindows\(planned, planVeoSceneSpans\(planned\)\)\.spans\s*\n\s*: planFacelessVeoSpans\(planned, duration\);/.test(SERVICE_SRC),
+    'Faceless elects its own windows, from the length the client picked');
   assert.ok(!/isMotion && mode === 'scene' \? \{ veoWindowReady: true \}/.test(SERVICE_SRC),
     'lock 4 gone: veoWindowReady is written for Faceless motion scenes too');
   assert.ok(/\.\.\.\(isMotion \? \{ veoWindowReady: true \} : \{\}\),/.test(SERVICE_SRC), 'and it is written for every motion scene');

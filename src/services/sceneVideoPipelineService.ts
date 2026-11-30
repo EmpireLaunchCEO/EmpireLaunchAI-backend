@@ -70,7 +70,7 @@ export interface SceneAudioVoiceOpts {
   voiceId?: GptAudioVoice;
 }
 export interface ConversationTurn { role: 'user' | 'assistant'; content: string }
-export interface SceneScript { sceneNumber: number; duration: number; visualType: 'motion'|'still'; narration: string; visualPrompt: string; /** 0-based index of the paired soraContent block for this motion scene (single ONE-call block (owner Sep 14; multi-block tolerated for legacy); undefined for still scenes. */ soraBlock?: number; /** AVATAR-VOICE RULE v3 (owner Sep 9): 'avatar-dialogue' = ONLY voice is the talking avatar's own first-person dialogue (lips moving on camera); 'narrator' = voiceover narration allowed (static avatar or no avatar). Never both in one scene; a video may mix across scenes. */ narrationRole?: 'avatar-dialogue' | 'narrator'; }
+export interface SceneScript { sceneNumber: number; duration: number; visualType: 'motion'|'still'; narration: string; visualPrompt: string; /** 0-based index of the paired soraContent block for this motion scene (single ONE-call block (owner Sep 14; multi-block tolerated for legacy); undefined for still scenes. */ soraBlock?: number; /** AVATAR-VOICE RULE v3 (owner Sep 9): 'avatar-dialogue' = ONLY voice is the talking avatar's own first-person dialogue (lips moving on camera); 'narrator' = voiceover narration allowed (static avatar or no avatar). Never both in one scene; a video may mix across scenes. */ narrationRole?: 'avatar-dialogue' | 'narrator'; /** Set when this scene's still could NOT be rendered: a scene with no picture can never host the paid take, so the election skips it. */ stillFailed?: boolean; }
 /** SORA SPAN (owner directive, live re-test; 16s cap + important-seconds Sep 14): ONE
  *  Sora take (16s tier, $1.60) shared by EVERY contiguous scene of a soraBlock. The
  *  single take is sliced contiguously into per-scene IMPORTANT-SECONDS windows
@@ -471,6 +471,24 @@ export function runRenderQC(media: string, opts?: { allowSilent?: boolean; match
   return report;
 }
 
+export type KenBurnsDirection = 'zoom-in' | 'pan-left' | 'pan-right';
+/** THE MOVE EACH STILL GETS (owner brief, Nov 30 — defect B): `kbDir` was
+ *  initialised 'zoom-in' and never reassigned, so the pan branches in renderClip
+ *  were dead code and every still only pushed in. The moves cycle zoom-in →
+ *  pan-left → pan-right, so no two CONSECUTIVE stills repeat the same move. Once the
+ *  threaded zoom reaches its 1.30 cap a "zoom-in" would be a frozen frame, so it
+ *  becomes the pan that differs from the previous move instead. Pure. */
+export function kenBurnsMoveForStill(
+  stillIndex: number,
+  previous: KenBurnsDirection | null,
+  zoomRoom: boolean,
+): KenBurnsDirection {
+  const cycle: KenBurnsDirection[] = ['zoom-in', 'pan-left', 'pan-right'];
+  const i = Math.max(0, Math.floor(Number(stillIndex) || 0)) % cycle.length;
+  const dir = cycle[i];
+  if (dir !== 'zoom-in' || zoomRoom) return dir;
+  return previous === 'pan-left' ? 'pan-right' : 'pan-left';
+}
 export function renderClip(input: string, output: string, duration: number, audio?: string, opts?: { kenburns?: boolean; kenburnsStartZoom?: number; kenburnsEndZoom?: number; kenburnsDir?: 'zoom-in' | 'pan-left' | 'pan-right'; padVideoToAudio?: boolean; stillCoverFit?: boolean; freezeTail?: boolean; sceneEntryFadeIn?: boolean }): Promise<void> {
   return new Promise((resolve,reject)=>{
     // Explicit arg order is load-bearing: for a still image we need `-loop 1` IMMEDIATELY before `-i image.png`.
@@ -563,11 +581,21 @@ export function renderClip(input: string, output: string, duration: number, audi
     const kbP = `min(on/${kbFrames - 1},1)`;
     // smoothstep: p²(3−2p) → velocity ~0 at both ends
     const kbEase = `(${kbP}*${kbP}*(3-2*${kbP}))`;
-    const kbZ = `'${kbZ0}+(${kbZ1}-${kbZ0})*${kbEase}'`;
+    // PAN *AND* ZOOM (owner brief, Nov 30 — defect B): both pan branches used to
+    // compute the SAME x — `(iw-iw/zoom)*ease` — so "pan-left" and "pan-right" were
+    // one move wearing two names, and at zoom 1.0 that slack is ZERO anyway (the
+    // "pan" was a still frame). A panning still therefore holds ONE constant zoom —
+    // the run's end zoom, never below 1.06 — and slides the crop across the slack
+    // that zoom creates, eased, from one edge to the other. A zooming still keeps the
+    // threaded zoom exactly as before. The two pans are now genuinely opposite moves.
+    const isPan = kbDir === 'pan-left' || kbDir === 'pan-right';
+    const panZoom = Math.max(kbZ0, kbZ1, 1.06);
+    const kbZ = isPan ? `'${panZoom}'` : `'${kbZ0}+(${kbZ1}-${kbZ0})*${kbEase}'`;
+    const panRoom = `(iw-iw/${panZoom})`;
     const kbXY = kbDir === 'pan-left'
-      ? `x='(iw-iw/zoom)*${kbEase}':y='ih/2-(ih/zoom/2)'`
+      ? `x='${panRoom}*(1-${kbEase})':y='ih/2-(ih/zoom/2)'`
       : kbDir === 'pan-right'
-        ? `x='${kbEase}*(iw-iw/zoom)':y='ih/2-(ih/zoom/2)'`
+        ? `x='${kbEase}*${panRoom}':y='ih/2-(ih/zoom/2)'`
         : `x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
     // RENDER #5 ADJUST (owner Oct 12 — "transition flash"): the old chain re-fed
     // the zoompan output through `minterpolate=mi_mode=mci` (motion-compensated
@@ -1798,16 +1826,204 @@ export function planVeoSceneSpans(script: SceneScript[]): SoraSpan[] {
  * two 8s calls, a 15s video one 6s call, a 10s video one 4s call; every length in
  * between is interpolated linearly, rounded down, and then rounded down again to
  * the largest legal take plan (4|6|8s, at most two calls) it can host.
- * Faceless was locked out of motion by four conditions — parse forced `still`,
- * createProject forced `still`, `spanPlans` was `mode==='scene'` only, and
- * `veoWindowReady` was written only for Scene. This is the election that replaces
- * them, and it is the ONE place that decides which Faceless scenes move.
  *
- * WHICH scenes move is DETERMINISTIC FROM THE NARRATION, never the planner's
- * taste: the HOOK (the first scene) and the PAYOFF (the last scene). The budget is
- * capped at the video's own planned length (never buy more motion than there is
- * video) with the legal 4s floor; a single-scene video buys one call.
+ * WHICH scenes move is ELECTED BY IMPORTANCE, from the plan's own words (owner
+ * brief, Nov 30 — *"the AI breaks down the video, sending the most important 8
+ * seconds to Veo, and the rest where it needs to go gpt image, pan/zoom"*). The old
+ * election took the hook and the payoff by POSITION, so a 15-second video — which
+ * buys exactly ONE take — always spent it on scene 1 and left the frame that sells
+ * as a still. A scene now scores on what it says: payoff/CTA language highest, a
+ * scene that names the product next, the hero product shot after that, and the hook
+ * as a TIEBREAK only — so a plan with no signals at all still elects scene 1 exactly
+ * as it does today.
  */
+/** What a scene is worth as the one moving shot. The ORDER is the policy. */
+export const VEO_SCENE_SCORE = {
+  // A payoff scene must out-rank a scene that only names the product AND shows a
+  // hero shot (30 + 20 = 50): the frame that sells wins, which is the owner's point.
+  payoff: 60,
+  product: 30,
+  hero: 20,
+  hook: 5,
+} as const;
+/** The smallest legal take (Veo's 4|6|8 enum): a scene shorter than this cannot
+ *  hold motion at all, so it is never elected. */
+export const VEO_SCENE_MIN_TAKE_SECONDS = 4;
+/** Offer/CTA language — the frame that SELLS. `CTA_PATTERNS` (this file) carries the
+ *  call-to-action wording; this adds the commercial wording around it. */
+const OFFER_PATTERN = /\b(?:shop|order|buy|price|cart|checkout|sale|deal|bundle|discount|free shipping|limited|available|stock|get yours|link in bio|dm|comment|follow|subscribe|save this|sign up|tap|click|visit|come by|try it|try them)\b|\$\s?\d|\d{1,3}\s?%\s?off/i;
+/** A close/hero product shot in the plan's own visual direction. */
+const HERO_SHOT_PATTERN = /\bclose[-\s]?up|\bmacro\b|\bhero shot\b|\bhero product\b|\bproduct shot\b|\bdetail shot\b|\bflat lay\b|\bheld in (?:her |his |their )?hands?\b/i;
+/** The product nouns a plan can name. Small and readable on purpose: this decides
+ *  where a PAID take lands, so it is never an LLM's guess and never a paid call. */
+const PRODUCT_NOUNS = [
+  'bracelet','necklace','earring','pendant','ring','candle','mug','shirt','tee','hoodie','sweatshirt',
+  'print','poster','sticker','tote','soap','balm','cream','serum','oil','book','journal','planner',
+  'keychain','tumbler','vase','blanket','pillow','purse','wallet','dress','jacket','hat','socks','coaster',
+  'resin','crochet','clay','jewelry','jewellery',
+];
+// Deliberately NOT in the list: 'bag', 'gift', 'bundle', 'kit', 'collection',
+// 'product', 'piece'. They read as scenery in an ordinary sentence ("a paper bakery
+// bag") and a false product hit would move a paid take off the frame that sells.
+/** Capitalised words that name a platform or a day, never her product. */
+const NON_PRODUCT_PROPER_NOUNS = new Set([
+  'tiktok','instagram','youtube','etsy','shopify','facebook','pinterest','amazon','google','monday','tuesday',
+  'wednesday','thursday','friday','saturday','sunday','january','february','march','april','june','july',
+  'august','september','october','november','december','every','each','this','that','these','those','today',
+  'tomorrow','tonight','and','but','so','then','when','while','because','if','it','you','your','we','our',
+]);
+/** THE PRODUCT/BRAND TOKENS THIS PLAN NAMES — read from the plan's own words: a
+ *  word from `PRODUCT_NOUNS`, or a capitalised proper noun INSIDE a sentence (the
+ *  first word of a sentence proves nothing). Pure + deterministic. */
+export function facelessProductTokens(script: SceneScript[]): string[] {
+  const tokens = new Set<string>();
+  for (const scene of script) {
+    const text = `${scene.narration || ''} ${scene.visualPrompt || ''}`;
+    for (const sentence of text.split(/[.!?;:\n]+/)) {
+      const words = sentence.trim().split(/\s+/).filter(Boolean);
+      for (const w of words.slice(1)) {
+        const clean = w.replace(/^[^A-Za-z]+/, '').replace(/[^A-Za-z'&-]+$/, '');
+        if (!/^[A-Z][a-z]{2,}$/.test(clean)) continue;
+        const lower = clean.toLowerCase();
+        if (NON_PRODUCT_PROPER_NOUNS.has(lower)) continue;
+        tokens.add(lower);
+      }
+    }
+    for (const m of text.toLowerCase().matchAll(/[a-z]{3,}/g)) {
+      const w = m[0];
+      const singular = w.replace(/s$/, '');
+      if (PRODUCT_NOUNS.includes(w)) tokens.add(w);
+      else if (PRODUCT_NOUNS.includes(singular)) tokens.add(singular);
+    }
+  }
+  return [...tokens].sort();
+}
+export interface SceneVeoImportance {
+  scene: number;
+  score: number;
+  /** The words that earned the score — this is what the log line says. */
+  reason: string;
+}
+/** Score ONE scene as the place a paid take should land. Deterministic from the
+ *  scene's own narration + visual direction; position is the TIEBREAK, never the
+ *  reason. */
+export function sceneVeoImportance(
+  scene: SceneScript,
+  productTokens: string[],
+  hookSceneNumber: number,
+): SceneVeoImportance {
+  const text = `${scene.narration || ''} ${scene.visualPrompt || ''}`;
+  const reasons: string[] = [];
+  let score = 0;
+  const ctaPattern = CTA_PATTERNS.find((re) => re.test(text));
+  const ctaWord = ctaPattern ? (text.match(ctaPattern)?.[0] ?? null) : null;
+  const offerWord = text.match(OFFER_PATTERN)?.[0] ?? null;
+  const payoffWord = ctaWord || offerWord;
+  if (payoffWord) {
+    score += VEO_SCENE_SCORE.payoff;
+    reasons.push(`payoff:${payoffWord.trim().toLowerCase()}`);
+  }
+  const named = productTokens.find((t) => new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(text));
+  if (named) {
+    score += VEO_SCENE_SCORE.product;
+    reasons.push(`names-product:${named}`);
+  }
+  const hero = text.match(HERO_SHOT_PATTERN);
+  if (hero) {
+    score += VEO_SCENE_SCORE.hero;
+    reasons.push(`hero-shot:${hero[0].toLowerCase()}`);
+  }
+  if (scene.sceneNumber === hookSceneNumber) {
+    score += VEO_SCENE_SCORE.hook;
+    reasons.push('hook-tiebreak');
+  }
+  return { scene: scene.sceneNumber, score, reason: reasons.join('+') || 'no-signal' };
+}
+export interface FacelessVeoElection {
+  /** The length the Veo budget was read from: THE CLIENT'S SELECTION when the
+   *  caller passes it, otherwise the plan's own delivered length. */
+  requestedSeconds: number;
+  /** 'selection' = the length she picked; 'delivered' = the plan's own total. */
+  budgetSource: 'selection' | 'delivered';
+  budgetSeconds: number;
+  /** The scenes that move, with the take each one hosts and the score it won with. */
+  elected: Array<{ scene: number; seconds: number; score: number; reason: string }>;
+  /** Every scene that did NOT get a take, the score it lost with, and why. */
+  passedOver: Array<{ scene: number; score: number; reason: string; why: string }>;
+}
+/** THE ONE ELECTION for Faceless motion: which scenes move, how many seconds each
+ *  hosts, and why. `planFacelessVeoWindows` is built from this and the pipeline logs
+ *  this same object, so the plan and the log can never disagree. Pure. */
+export function electFacelessVeoScenes(script: SceneScript[], selectedSeconds?: number): FacelessVeoElection {
+  const selection = Number(selectedSeconds);
+  const hasSelection = Number.isFinite(selection) && selection > 0;
+  // THE CLIENT'S SELECTION IS THE CONTRACT (owner brief, Nov 30 — defect C): the
+  // budget used to be read off `deliveredVideoDuration(script)` (15.4s today), so a
+  // second of plan drift (14.4 → 14) dropped the same 15-second request from a 6s
+  // take to a 4s one. The length she picked is what the table is read against.
+  const requestedSeconds = hasSelection ? selection : deliveredVideoDuration(script);
+  const empty: FacelessVeoElection = {
+    requestedSeconds,
+    budgetSource: hasSelection ? 'selection' : 'delivered',
+    budgetSeconds: 0,
+    elected: [],
+    passedOver: [],
+  };
+  if (!script.length) return empty;
+  const dur = (s: SceneScript) => (Number.isFinite(s.duration) ? Number(s.duration) : 0);
+  const plannedTotal = script.reduce((a, s) => a + dur(s), 0);
+  const hookSceneNumber = script[0].sceneNumber;
+  const productTokens = facelessProductTokens(script);
+  const byScene = new Map(script.map((s) => [s.sceneNumber, s]));
+  // Highest score first; a TIE goes to the earlier scene, so a plan with no signals
+  // still elects scene 1 — behaviour is never worse than the position-only election.
+  const ranked = script
+    .map((s) => sceneVeoImportance(s, productTokens, hookSceneNumber))
+    .sort((a, b) => (b.score - a.score) || (a.scene - b.scene));
+  const unelectableWhy = (r: SceneVeoImportance): string | null => {
+    const s = byScene.get(r.scene);
+    if (!s) return 'unknown-scene';
+    if (s.stillFailed === true) return 'still-not-rendered'; // no picture = no host
+    if (dur(s) < VEO_SCENE_MIN_TAKE_SECONDS) return 'too-short-to-hold-a-take';
+    return null;
+  };
+  const legal = ranked.filter((r) => unelectableWhy(r) === null);
+  const candidates = legal.slice(0, Math.max(0, Math.min(VEO_FACELESS_MOTION_CALLS, legal.length)));
+  const candidateScenes = new Set(candidates.map((c) => c.scene));
+  const electedSet = new Set(candidateScenes);
+  const slotSum = script.filter((s) => electedSet.has(s.sceneNumber)).reduce((a, s) => a + dur(s), 0);
+  const stillSlack = script
+    .filter((s) => !electedSet.has(s.sceneNumber))
+    .reduce((a, s) => a + Math.max(0, dur(s) - MIN_STILL_SCENE_SECONDS), 0);
+  // How much motion this plan can actually SHOW: the motion slots themselves plus
+  // the stills' slack above their floor. Buying more grows the slots and the file
+  // ships longer than she asked for.
+  const hostable = Math.floor(slotSum + stillSlack);
+  const modelSeconds = veoFacelessMotionBudgetSeconds(requestedSeconds);
+  const budget = hostable >= modelSeconds - 1
+    ? Math.min(modelSeconds, Math.floor(plannedTotal))
+    : Math.min(modelSeconds, hostable);
+  const seconds = candidates.length
+    ? bestVeoTargetSum(budget, Math.min(VEO_FACELESS_MOTION_CALLS, candidates.length))
+    : [];
+  const elected = candidates.slice(0, seconds.length).map((c, i) => ({
+    scene: c.scene,
+    seconds: seconds[i],
+    score: c.score,
+    reason: c.reason,
+  }));
+  const electedScenes = new Set(elected.map((e) => e.scene));
+  const passedOver = ranked
+    .filter((r) => !electedScenes.has(r.scene))
+    .map((r) => ({
+      scene: r.scene,
+      score: r.score,
+      reason: r.reason,
+      why: unelectableWhy(r)
+        ?? (candidateScenes.has(r.scene) ? 'budget-spent' : 'lower-score'),
+    }));
+  return { requestedSeconds, budgetSource: hasSelection ? 'selection' : 'delivered', budgetSeconds: budget, elected, passedOver };
+}
 /** The largest legal (4|6|8) take plan that sums to AT MOST `budget` in at most
  *  `maxCalls` calls — i.e. the motion a plan of this length can actually show.
  *  [] when even a single 4s clip is more than the budget (a video too short for
@@ -1821,43 +2037,20 @@ export function bestVeoTargetSum(budget: number, maxCalls: number): number[] {
   }
   return [];
 }
-export function planFacelessVeoWindows(script: SceneScript[]): MotionWindow[] {
-  if (!script.length) return [];
-  const dur = (s: SceneScript) => (Number.isFinite(s.duration) ? Number(s.duration) : 0);
-  const plannedTotal = script.reduce((a, s) => a + dur(s), 0);
-  const hook = script[0];
-  const payoff = script[script.length - 1];
-  const elected = hook.sceneNumber === payoff.sceneNumber
-    ? [hook.sceneNumber]
-    : [hook.sceneNumber, payoff.sceneNumber];
-  const electedSet = new Set(elected);
-  const slotSum = script.filter((s) => electedSet.has(s.sceneNumber)).reduce((a, s) => a + dur(s), 0);
-  const stillSlack = script
-    .filter((s) => !electedSet.has(s.sceneNumber))
-    .reduce((a, s) => a + Math.max(0, dur(s) - MIN_STILL_SCENE_SECONDS), 0);
-  // How much motion this plan can actually SHOW: the motion slots themselves plus
-  // the stills' slack above their floor. Buying more grows the slots and the file
-  // ships longer than she asked for.
-  const hostable = Math.floor(slotSum + stillSlack);
-  // THE REQUEST DECIDES THE MOTION, NOT A PRODUCT CONSTANT (owner Nov 18 — "the
-  // 15-second clip coming out at 20 seconds"; owner Nov 19 — THE DURATION TABLE:
-  // "a 10 second video gets 4 seconds of Veo, a 15 second video gets 6, a 30 second
-  // video gets 16"). The budget is read off the length she asked for — the plan's own
-  // delivered length, which is what her request produces — instead of the flat 16s
-  // every video used to buy. It is then rounded DOWN to the largest legal take plan
-  // (4|6|8s takes, at most two calls) this plan can actually host: buying more grows
-  // the slots and ships a file longer than she asked for.
-  const requestedSeconds = deliveredVideoDuration(script);
-  const modelSeconds = veoFacelessMotionBudgetSeconds(requestedSeconds);
-  const budget = hostable >= modelSeconds - 1
-    ? Math.min(modelSeconds, Math.floor(plannedTotal))
-    : Math.min(modelSeconds, hostable);
-  const seconds = bestVeoTargetSum(budget, Math.min(VEO_FACELESS_MOTION_CALLS, elected.length));
+/** The Faceless motion windows for a plan. `selectedSeconds` is the length the
+ *  CLIENT picked (what reached `createProject`); omit it only where no selection
+ *  exists. */
+export function planFacelessVeoWindows(script: SceneScript[], selectedSeconds?: number): MotionWindow[] {
+  const election = electFacelessVeoScenes(script, selectedSeconds);
+  if (!election.elected.length) return [];
+  // The take SIZES were handed out by score; the offsets run in SCENE order because
+  // the persisted span metadata is positional.
+  const ordered = election.elected.slice().sort((a, b) => a.scene - b.scene);
   const windows: MotionWindow[] = [];
   let offset = 0;
-  for (let i = 0; i < Math.min(seconds.length, elected.length); i++) {
-    windows.push({ sceneNumber: elected[i], motionStartSeconds: offset, motionSeconds: seconds[i] });
-    offset += seconds[i];
+  for (const e of ordered) {
+    windows.push({ sceneNumber: e.scene, motionStartSeconds: offset, motionSeconds: e.seconds });
+    offset += e.seconds;
   }
   return windows;
 }
@@ -1883,8 +2076,8 @@ export function shouldRenderStillInstead(
  *  metadata shape is identical to Scene's and the worker's Veo pre-pass runs
  *  unchanged — the same proven transport, the same exactly-once operation keys,
  *  the same per-window cost ledger. */
-export function planFacelessVeoSpans(script: SceneScript[]): SoraSpan[] {
-  const windows = planFacelessVeoWindows(script);
+export function planFacelessVeoSpans(script: SceneScript[], selectedSeconds?: number): SoraSpan[] {
+  const windows = planFacelessVeoWindows(script, selectedSeconds);
   if (!windows.length) return [];
   const run = script.filter((s) => windows.some((w) => w.sceneNumber === s.sceneNumber));
   return [{
@@ -4729,9 +4922,14 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // motion budget is the whole video (capped at 30s). The old Sora-shaped span
     // election (ONE contiguous <=16s take per block, "important windows only") is no
     // longer used for Scene mode: a scene that is on screen always moves.
+    // THE CLIENT'S SELECTION IS THE BUDGET'S SOURCE (owner brief, Nov 30 — defect
+    // C): `duration` is the length she picked, already rounded to the second the
+    // duration table is written in. The plan's own dissolve-compensated total is
+    // NOT the contract — 15.4s and 14.4s are both "15 seconds" to her.
+    const facelessElection = mode === 'faceless' ? electFacelessVeoScenes(planned, duration) : null;
     let spanPlans = mode === 'scene'
       ? capVeoMotionWindows(planned, planVeoSceneSpans(planned)).spans
-      : planFacelessVeoSpans(planned);
+      : planFacelessVeoSpans(planned, duration);
     planned.splice(0, planned.length, ...applyVeoSceneMotion(planned, spanPlans));
     // THE WINDOW DECIDES THE SLOT (Faceless, Nov 11). The takes are fixed by the
     // owner's duration table (8+8 for 30s, one 6 for 15s, one 4 for 10s); the SCENE
@@ -4748,6 +4946,15 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     }
     const motionSeconds = spanPlans.reduce((a, sp) => a + sp.windows.reduce((b, w) => b + w.motionSeconds, 0), 0);
     trace(`${mode === 'scene' ? 'veo_whole_video_motion' : 'faceless_veo_motion'} project=${projectId} windows=${spanPlans.reduce((a, sp) => a + sp.windows.length, 0)} motionSeconds=${motionSeconds} stillScenes=${planned.filter((s) => s.visualType !== 'motion').length} usd=${veoCostUsd(motionSeconds)}`);
+    // WHY THE MOVING SECONDS LANDED WHERE THEY DID (owner brief, Nov 30 — defect A):
+    // one line per elected scene, naming the words that won it, plus the scenes it
+    // beat and why they lost. A silent election is a lie of omission.
+    if (facelessElection) {
+      for (const e of facelessElection.elected) {
+        trace(`veo_election scene=${e.scene} seconds=${e.seconds} score=${e.score} reason=${e.reason}`);
+      }
+      trace(`veo_election_lost project=${projectId} requested=${facelessElection.requestedSeconds}s source=${facelessElection.budgetSource} budget=${facelessElection.budgetSeconds}s scenes=[${facelessElection.passedOver.map((p) => `${p.scene}:${p.score}:${p.why}:${p.reason}`).join(' | ')}]`);
+    }
     const motionWindowByScene = new Map<number, MotionWindow>();
     for (const span of spanPlans) for (const w of span.windows) motionWindowByScene.set(w.sceneNumber, w);
     // CONTENT DIRECTION (owner Sep 9 — folded into this planner rewrite): resolve
@@ -5507,7 +5714,8 @@ if (!skipGeneration) {
       // Ken Burns continuity state (threaded across consecutive still scenes; see
       // the renderClip call below — SEAMLESS STITCHING, owner Sep 17).
       let kbCam: number | null = null;
-      let kbDir: 'zoom-in' | 'pan-left' | 'pan-right' = 'zoom-in';
+      let kbStillIndex = 0;
+      let kbPrevDir: KenBurnsDirection | null = null;
       // NARRATION IS RESOLVED PER SCENE, AT ASSEMBLY TIME (owner Nov 4 launch
       // render): the old loop read `metadata.audioLocalPath` off the scene list it
       // had in hand, so a scene whose audio was written later — or whose temp file
@@ -5561,10 +5769,16 @@ if (!skipGeneration) {
           const nextEnd = Math.min(1.30, nextStart + 0.10);
           kbOpts.kenburnsStartZoom = nextStart;
           kbOpts.kenburnsEndZoom = nextEnd;
-          kbOpts.kenburnsDir = kbDir;
+          // THE STILL REALLY PANS (owner brief, Nov 30 — defect B): the move is
+          // chosen per still instead of being pinned to 'zoom-in' for the whole run.
+          const move = kenBurnsMoveForStill(kbStillIndex, kbPrevDir, nextEnd - nextStart > 1e-6);
+          kbOpts.kenburnsDir = move;
+          kbPrevDir = move;
+          kbStillIndex += 1;
           kbCam = nextEnd;
         } else {
           kbCam = null; // Sora motion scene = fresh camera for the next still run
+          kbPrevDir = null;
         }
         // RENDER #5 PREP (owner ADJUST — "video cut short at the end"): the FINAL
         // scene's video is padded (tpad still-hold) to cover the full narration end
