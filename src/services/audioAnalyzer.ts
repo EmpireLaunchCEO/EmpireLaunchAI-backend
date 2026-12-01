@@ -18,6 +18,21 @@ export interface NoiseSpike {
   probableCause: 'no-speech' | 'drowned-speech';
 }
 
+/**
+ * WHY the sound could not be pulled out of a clip. "No sound track" is the one a
+ * client can actually answer ("is it muted?"); the other two are ours.
+ */
+export type AudioExtractFailureReason = 'file_missing' | 'no_audio_stream' | 'extraction_failed';
+
+export interface AudioExtractFailure {
+  ok: false;
+  reason: AudioExtractFailureReason;
+  /** Exactly what happened — written to the log and to the record. */
+  detail: string;
+}
+
+export type AudioExtractOutcome = { ok: true; path: string } | AudioExtractFailure;
+
 // ─── Audio Analyzer ─────────────────────────────────────────────────────────
 
 /**
@@ -35,18 +50,36 @@ export class AudioAnalyzer {
   }
 
   /**
-   * Extract audio track from a video file.
-   * Returns path to extracted MP3 file.
+   * Extract the sound track, and say WHY when it cannot.
+   *
+   * The clip is probed FIRST: a file with no audio stream at all (muted, or a
+   * silent screen recording) is not an ffmpeg failure and must not be reported
+   * as one — it is a clip with no sound, which is a question for the client.
    */
-  async extractAudio(videoPath: string): Promise<string | null> {
+  async extractAudioDetailed(videoPath: string): Promise<AudioExtractOutcome> {
     if (!fs.existsSync(videoPath)) {
-      console.warn(`[AudioAnalyzer] Video not found: ${videoPath}`);
-      return null;
+      return this.fail('file_missing', `The clip is not on disk: ${videoPath}`);
+    }
+
+    const probe = await new Promise<{ streams?: any[]; error?: string }>((resolve) => {
+      ffmpeg.ffprobe(videoPath, (err, data) => {
+        if (err) resolve({ error: err.message });
+        else resolve({ streams: data?.streams || [] });
+      });
+    });
+
+    if (probe.error) {
+      return this.fail('extraction_failed', `The clip could not be read: ${probe.error}`);
+    }
+
+    const audioStreams = (probe.streams || []).filter((s: any) => s.codec_type === 'audio');
+    if (audioStreams.length === 0) {
+      return this.fail('no_audio_stream', `The clip has no sound track at all (${(probe.streams || []).length} stream(s), none of them audio)`);
     }
 
     const outputPath = path.join(this.tempDir, `audio_${uuidv4().slice(0, 8)}.mp3`);
 
-    return new Promise((resolve) => {
+    return new Promise<AudioExtractOutcome>((resolve) => {
       ffmpeg(videoPath)
         .outputOptions([
           '-vn',           // No video
@@ -56,15 +89,34 @@ export class AudioAnalyzer {
           '-q:a', '4',
         ])
         .on('end', () => {
-          console.log(`[AudioAnalyzer] Extracted audio: ${outputPath}`);
-          resolve(outputPath);
+          const size = fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0;
+          if (size === 0) {
+            resolve(this.fail('extraction_failed', `ffmpeg reported success but wrote an empty audio file: ${outputPath}`));
+            return;
+          }
+          console.log(`[AudioAnalyzer] Extracted audio: ${outputPath} (${size} bytes)`);
+          resolve({ ok: true, path: outputPath });
         })
         .on('error', (err) => {
-          console.warn('[AudioAnalyzer] Audio extraction failed:', err.message);
-          resolve(null);
+          resolve(this.fail('extraction_failed', `ffmpeg could not extract the sound: ${err.message}`));
         })
         .save(outputPath);
     });
+  }
+
+  private fail(reason: AudioExtractFailureReason, detail: string): AudioExtractFailure {
+    console.error(`[AudioAnalyzer] ${reason}: ${detail}`);
+    return { ok: false, reason, detail };
+  }
+
+  /**
+   * Extract audio track from a video file.
+   * Returns path to extracted MP3 file, or null — use `extractAudioDetailed`
+   * when the reason matters.
+   */
+  async extractAudio(videoPath: string): Promise<string | null> {
+    const outcome = await this.extractAudioDetailed(videoPath);
+    return outcome.ok ? outcome.path : null;
   }
 
   /**

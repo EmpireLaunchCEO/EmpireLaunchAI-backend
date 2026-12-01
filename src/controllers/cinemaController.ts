@@ -458,10 +458,24 @@ export class CinemaController {
       });
 
       if (outcome.status !== 'completed') {
-        res.status(500).json({
+        // A FAILED EDIT IS A QUESTION, NOT A DEAD-END RED LINE (owner, Nov 9:
+        // "repair before refusal; a refusal is one question in her chat").
+        // The cause is named on the record and in the log, the client's screen
+        // gets one turn she can answer, and nothing is spent on a failure.
+        const message = outcome.failure?.message || outcome.error || 'The edit failed';
+        console.error(
+          `[CinemaController] Edit failed for ${userId} — ${outcome.failure?.cause || 'unknown'}: ${outcome.failure?.detail || message}`,
+        );
+        res.status(422).json({
           success: false,
-          error: outcome.error || 'The edit failed',
-          asset: { id: outcome.editId, videoUrl: '', status: 'failed', error: outcome.error || 'The edit failed' },
+          status: outcome.chat ? 'needs_answer' : 'failed',
+          error: message,
+          ...(outcome.failure
+            ? { failure: { cause: outcome.failure.cause, detail: outcome.failure.detail, message: outcome.failure.message } }
+            : {}),
+          chat: outcome.chat ? [outcome.chat] : [],
+          awaitingAnswer: !!outcome.chat,
+          asset: { id: outcome.editId, videoUrl: '', status: 'failed', error: message },
         });
         return;
       }

@@ -21,6 +21,8 @@ import {
   AIR_BEFORE_SPEECH_SECONDS,
   PAUSE_TRIM_THRESHOLD_SECONDS,
   FURTHER_PASS_PAUSE_THRESHOLD_SECONDS,
+  cleanupFailureLabel,
+  type CleanupFailureReason,
   type EditDecision,
 } from './speechCleanupService.js';
 
@@ -133,6 +135,31 @@ export interface EditCutOutcome {
   /** Captions, burnt in after the cut. */
   captions: CaptionsOnRecord;
   error?: string;
+  /** WHICH cause it was, machine-readable, so the record names it. */
+  failure?: EditFailure;
+  /**
+   * ONE turn for the client's chat instead of a bare red line: a question she can
+   * actually answer. Never a question about something this pipeline cannot do.
+   */
+  chat?: EditChatTurn;
+}
+
+/** Every way an edit can fail, named. */
+export type EditFailureCause = CleanupFailureReason | 'no_input' | 'not_found' | 'original_unreachable';
+
+export interface EditFailure {
+  cause: EditFailureCause;
+  /** The raw detail: provider status and body, ffmpeg message, missing path. */
+  detail: string;
+  /** Plain words for the client's record. */
+  message: string;
+}
+
+/** One turn the client's chat receives when an edit fails. */
+export interface EditChatTurn {
+  role: 'assistant';
+  content: string;
+  options?: string[];
 }
 
 export interface PriorEdit {
@@ -163,6 +190,14 @@ export interface EditRecord {
   captions: CaptionsOnRecord;
 }
 
+export interface FailedEditRecord {
+  userId: string;
+  editId: string;
+  videoPath: string;
+  failure: EditFailure;
+  captionsEnabled: boolean;
+}
+
 /** Everything this service touches outside its own process, swappable for tests. */
 export interface EditCutDeps {
   findPriorEdit(userId: string, outputSha256: string): Promise<PriorEdit | null>;
@@ -190,8 +225,12 @@ export interface EditCutDeps {
       editsApplied: number;
       cuts: EditDecision[];
       error?: string;
+      failureReason?: CleanupFailureReason;
+      failureDetail?: string;
     }>;
   };
+  /** File a failed attempt so the record names its cause (never a silent 500). */
+  recordFailure(record: FailedEditRecord): Promise<void>;
   duration(videoPath: string): Promise<number>;
   /**
    * CAPTIONS — their own step, run on the CUT file so the word timings match
@@ -306,9 +345,40 @@ async function defaultRecordEdit(record: EditRecord): Promise<{ creationId: stri
   return { creationId: record.creationId, approvalId: record.approvalId };
 }
 
+/**
+ * File a FAILED edit. Without this a failure left no row anywhere, so "it did not
+ * work" was the whole of what the product could ever say about it.
+ */
+async function defaultRecordFailure(record: FailedEditRecord): Promise<void> {
+  await db
+    .insert(schema.creations)
+    .values({
+      id: record.editId,
+      userId: record.userId,
+      type: 'edited_video',
+      title: `Edit failed — ${record.failure.message}`,
+      status: 'failed',
+      fileUrl: '',
+      metadata: {
+        failure: {
+          cause: record.failure.cause,
+          detail: record.failure.detail,
+          message: record.failure.message,
+        },
+        videoPath: record.videoPath,
+        captionsEnabled: record.captionsEnabled,
+      },
+    })
+    .onConflictDoNothing();
+  console.error(
+    `[EditCut] Recorded failure ${record.editId} — ${record.failure.cause}: ${record.failure.detail}`,
+  );
+}
+
 export const defaultEditCutDeps: EditCutDeps = {
   findPriorEdit: defaultFindPriorEdit,
   recordEdit: defaultRecordEdit,
+  recordFailure: defaultRecordFailure,
   storage: r2Storage,
   cleanup: speechCleanupService,
   duration: (videoPath: string) => audioAnalyzer.getDuration(videoPath),
@@ -366,6 +436,107 @@ async function fetchStoredOriginal(prior: PriorEdit, workDir: string, storage: E
   throw new Error('Stored original is no longer reachable');
 }
 
+// ─── Failure words ──────────────────────────────────────────────────────────
+
+/**
+ * The causes split in two, and the split matters:
+ *
+ *  - a cause the CLIENT can answer (no sound, no talking, a clip that will not
+ *    read) becomes the question she is asked, in plain words, in her chat;
+ *  - a cause that is OURS (no key, the service refused, the service was
+ *    unreachable) is never dressed up as her problem. She is told it is on our
+ *    side, told nothing she did caused it, and asked the one thing she can
+ *    answer: shall we try again.
+ */
+export function defaultFailureMessage(cause: EditFailureCause): string {
+  switch (cause) {
+    case 'no_audio_stream':
+      return 'that clip has no sound track';
+    case 'empty_transcript':
+      return 'no talking was heard in that clip';
+    case 'extraction_failed':
+    case 'audio_missing':
+      return 'the sound could not be read out of that clip';
+    case 'file_missing':
+    case 'not_found':
+      return 'the uploaded clip could not be found on the server';
+    case 'key_missing':
+      return 'this server cannot read speech yet (no transcription key)';
+    case 'provider_rejected':
+      return 'the speech reader refused the request';
+    case 'unreachable':
+      return 'the speech reader could not be reached';
+    case 'apply_failed':
+      return 'the cuts could not be written to the file';
+    case 'original_unreachable':
+      return 'your original clip is no longer reachable';
+    case 'no_input':
+      return 'no clip reached the editor';
+    default:
+      return 'the edit failed for an unnamed reason';
+  }
+}
+
+/** The client's own sentence — the cause in plain words, no jargon, no charge. */
+export function plainWordsFor(cause: EditFailureCause | undefined, serviceError: string): string {
+  const label = cause && cause !== 'unknown' ? defaultFailureMessage(cause) : serviceError;
+  return label;
+}
+
+/** True when the client can actually do something about this cause. */
+function clientCanAnswer(cause: EditFailureCause): boolean {
+  return (
+    cause === 'no_audio_stream' ||
+    cause === 'empty_transcript' ||
+    cause === 'extraction_failed' ||
+    cause === 'audio_missing' ||
+    cause === 'not_found'
+  );
+}
+
+/**
+ * ONE turn for the chat. A question is a promise: the client is only asked
+ * something this pipeline can act on, and every option is an answer that
+ * changes what happens next.
+ */
+export function chatForFailure(failure: EditFailure): EditChatTurn {
+  if (failure.cause === 'no_audio_stream' || failure.cause === 'empty_transcript') {
+    return {
+      role: 'assistant',
+      content: "I couldn't hear any talking in that clip — is it muted, or is the speech under music?",
+      options: ["It's muted", 'The talking is under music', 'It does have talking'],
+    };
+  }
+  if (failure.cause === 'extraction_failed' || failure.cause === 'audio_missing') {
+    return {
+      role: 'assistant',
+      content: "The sound wouldn't come out of that clip when I read it — can you send it again, or as an MP4?",
+      options: ["I'll send it again", "It's an MP4"],
+    };
+  }
+  if (failure.cause === 'not_found' || failure.cause === 'file_missing' || failure.cause === 'original_unreachable') {
+    return {
+      role: 'assistant',
+      content: "I couldn't reach the clip you uploaded — can you send it again?",
+      options: ["I'll send it again"],
+    };
+  }
+  if (clientCanAnswer(failure.cause)) {
+    return {
+      role: 'assistant',
+      content: 'That clip would not read — can you send it again?',
+      options: ["I'll send it again"],
+    };
+  }
+  // Ours, not hers.
+  return {
+    role: 'assistant',
+    content:
+      "I couldn't read the sound in that clip, and that's on my side, not your video. Nothing you did caused it and nothing was used up. Shall I try it again?",
+    options: ['Try it again', 'Not now'],
+  };
+}
+
 // ─── The job ────────────────────────────────────────────────────────────────
 
 /**
@@ -386,7 +557,7 @@ export async function runEditCut(
   let captionedPath: string | undefined;
   let outputPublished = false;
 
-  const failure = (error: string): EditCutOutcome => ({
+  const buildFailure = (failure: EditFailure): EditCutOutcome => ({
     status: 'failed',
     editId,
     videoUrl: '',
@@ -413,13 +584,49 @@ export async function runEditCut(
       cues: 0,
       words: 0,
     },
-    error,
+    error: failure.message,
+    failure,
+    chat: chatForFailure(failure),
   });
 
-  try {
-    if (!request.videoPath) return failure('No video supplied');
+  /**
+   * Fail LOUDLY: the cause and its raw detail go to the log and to the record,
+   * and the client's chat gets one turn she can answer. Nothing is spent on a
+   * failure and the record says so in plain words.
+   */
+  const fail = async (
+    cause: EditFailureCause,
+    detail: string,
+    message?: string,
+  ): Promise<EditCutOutcome> => {
+    const failure: EditFailure = { cause, detail, message: message || defaultFailureMessage(cause) };
+    console.error(`[EditCut] Failed — ${cause}: ${detail}`);
+    const outcome = buildFailure(failure);
+    try {
+      await d.recordFailure({
+        userId: request.userId,
+        editId,
+        videoPath: request.videoPath,
+        failure,
+        captionsEnabled: request.captionsEnabled !== false,
+      });
+    } catch (recordErr: any) {
+      console.error(`[EditCut] Could not record the failure: ${recordErr?.message || recordErr}`);
+    }
+    return outcome;
+  };
 
-    const inputLocal = await materialiseInput(request.videoPath, workDir);
+  try {
+    if (!request.videoPath) {
+      return fail('no_input', 'The request carried no video path', 'No clip reached me — upload it again and I will cut it.');
+    }
+
+    let inputLocal: string;
+    try {
+      inputLocal = await materialiseInput(request.videoPath, workDir);
+    } catch (err: any) {
+      return fail('not_found', String(err?.message || err));
+    }
     const inputSha256 = sha256File(inputLocal);
 
     // A file we produced comes back with our hash on it: cut again FROM THE
@@ -433,7 +640,11 @@ export async function runEditCut(
     let originalR2Key: string | undefined;
 
     if (prior) {
-      sourceLocal = await fetchStoredOriginal(prior, workDir, d.storage);
+      try {
+        sourceLocal = await fetchStoredOriginal(prior, workDir, d.storage);
+      } catch (err: any) {
+        return fail('original_unreachable', String(err?.message || err));
+      }
       originalUrl = prior.originalUrl;
       originalR2Key = prior.originalR2Key;
       console.log(`[EditCut] Pass ${pass} — re-cutting from the stored original (${pauseThresholdSeconds}s pause threshold)`);
@@ -454,7 +665,12 @@ export async function runEditCut(
 
     const cleaned = await d.cleanup.processVideo(sourceLocal, request.userId, { pauseThresholdSeconds });
     if (!cleaned.success || !cleaned.outputPath || !fs.existsSync(cleaned.outputPath)) {
-      return failure(cleaned.error || 'The cut could not be applied to this file');
+      // The cleanup service names its own cause; carry it, never flatten it.
+      return fail(
+        cleaned.failureReason || 'unknown',
+        cleaned.failureDetail || cleaned.error || 'The cut produced no file',
+        cleaned.error ? plainWordsFor(cleaned.failureReason, cleaned.error) : undefined,
+      );
     }
 
     // ── CAPTIONS — their own step, on the CUT file ──────────────────────────
@@ -618,8 +834,7 @@ export async function runEditCut(
       captions,
     };
   } catch (err: any) {
-    console.error('[EditCut] Failed:', err?.message || err);
-    return failure(err?.message || 'The edit failed');
+    return fail('unknown', String(err?.stack || err?.message || err));
   } finally {
     // The captioned file is an intermediate once it is published; if storage was
     // not available it IS the deliverable, so it stays.

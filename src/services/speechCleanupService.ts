@@ -23,6 +23,49 @@ interface FillerCandidate {
   context: string;     // ±5 words of surrounding context
 }
 
+/**
+ * Every way an edit can fail to read the clip. A failure must name its cause, so
+ * the record and the log say which of these it was instead of one sentence that
+ * fits none of them.
+ */
+export type CleanupFailureReason =
+  | 'file_missing'
+  | 'no_audio_stream'
+  | 'extraction_failed'
+  | 'key_missing'
+  | 'audio_missing'
+  | 'provider_rejected'
+  | 'empty_transcript'
+  | 'unreachable'
+  | 'apply_failed'
+  | 'unknown';
+
+/** Plain words for the record, one per cause. */
+export function cleanupFailureLabel(reason: CleanupFailureReason): string {
+  switch (reason) {
+    case 'file_missing':
+      return 'the uploaded clip could not be found on the server';
+    case 'no_audio_stream':
+      return 'that clip has no sound track';
+    case 'extraction_failed':
+      return 'the sound could not be pulled out of that clip';
+    case 'key_missing':
+      return 'this server cannot transcribe audio yet (no transcription key)';
+    case 'audio_missing':
+      return 'the extracted sound file went missing before it was read';
+    case 'provider_rejected':
+      return 'the transcription service refused the request';
+    case 'empty_transcript':
+      return 'no words were heard in that clip';
+    case 'unreachable':
+      return 'the transcription service could not be reached';
+    case 'apply_failed':
+      return 'the cuts could not be written to the file';
+    default:
+      return 'the edit failed for an unnamed reason';
+  }
+}
+
 export interface CleanupResult {
   success: boolean;
   outputPath?: string;
@@ -31,7 +74,21 @@ export interface CleanupResult {
   editsApplied: number;
   cuts: EditDecision[];
   error?: string;
+  /** WHICH cause, machine-readable, so the record names it. */
+  failureReason?: CleanupFailureReason;
+  /** The raw detail (provider status + body, ffmpeg message, …). */
+  failureDetail?: string;
 }
+
+/** What `analyzeVideo` returns: the analysis, or the cause it could not happen. */
+export type AnalysisOutcome =
+  | {
+      ok: true;
+      transcription: Awaited<ReturnType<typeof transcriptionService.transcribe>>;
+      silences: SilenceRegion[];
+      edits: EditDecision[];
+    }
+  | { ok: false; reason: CleanupFailureReason; detail: string };
 
 // ─── Known filler words ─────────────────────────────────────────────────────
 
@@ -97,40 +154,43 @@ export class SpeechCleanupService {
 
   /**
    * Full analysis: extract audio, transcribe, detect silences, build EDL.
+   *
+   * Every way this can fail now NAMES ITSELF. The old version returned `null`
+   * for three unrelated causes and the caller wrote one sentence that fitted
+   * none of them, so a real production failure was undiagnosable from the
+   * client's screen, the record and the log alike.
    */
-  async analyzeVideo(videoPath: string, options: CleanupOptions = {}): Promise<{
-    transcription: Awaited<ReturnType<typeof transcriptionService.transcribe>>;
-    silences: SilenceRegion[];
-    edits: EditDecision[];
-  } | null> {
+  async analyzeVideo(videoPath: string, options: CleanupOptions = {}): Promise<AnalysisOutcome> {
     const pauseThreshold = options.pauseThresholdSeconds ?? PAUSE_TRIM_THRESHOLD_SECONDS;
-    // 1. Extract audio
-    const audioPath = await audioAnalyzer.extractAudio(videoPath);
-    if (!audioPath) {
-      console.warn('[SpeechCleanup] Failed to extract audio');
-      return null;
-    }
 
-    // 2. Transcribe
-    const transcription = await transcriptionService.transcribe(audioPath);
-    if (!transcription || transcription.words.length === 0) {
-      console.warn('[SpeechCleanup] Transcription failed or returned no words');
+    // 1. Extract audio — the probe says whether there was any sound to read.
+    const audio = await audioAnalyzer.extractAudioDetailed(videoPath);
+    if (!audio.ok) {
+      console.error(`[SpeechCleanup] Analysis failed — ${audio.reason}: ${audio.detail}`);
+      return { ok: false, reason: audio.reason, detail: audio.detail };
+    }
+    const audioPath = audio.path;
+
+    // 2. Transcribe — the service says which of its causes it was.
+    const transcription = await transcriptionService.transcribeDetailed(audioPath);
+    if (!transcription.ok) {
+      console.error(`[SpeechCleanup] Analysis failed — ${transcription.reason}: ${transcription.detail}`);
       audioAnalyzer.cleanup(audioPath);
-      return null;
+      return { ok: false, reason: transcription.reason, detail: transcription.detail };
     }
 
     // 3. Detect silences
     const silences = await audioAnalyzer.detectSilences(audioPath, pauseThreshold);
 
     // 4. Build Edit Decision List (needs audioPath for Pass D: noise detection)
-    const edits = await this.buildEditDecisionList(transcription.words, silences, audioPath);
+    const edits = await this.buildEditDecisionList(transcription.result.words, silences, audioPath);
 
     // Clean up temp audio AFTER EDL is built (Pass D needs it)
     audioAnalyzer.cleanup(audioPath);
 
     console.log(`[SpeechCleanup] Analysis complete: ${edits.length} edit decisions`);
 
-    return { transcription, silences, edits };
+    return { ok: true, transcription: transcription.result, silences, edits };
   }
 
   /**
@@ -491,8 +551,19 @@ export class SpeechCleanupService {
 
     try {
       const analysis = await this.analyzeVideo(videoPath, options);
-      if (!analysis) {
-        return { success: false, editsApplied: 0, cuts: [], error: 'Analysis failed — could not extract or transcribe audio' };
+      if (!analysis.ok) {
+        // The cause travels with the failure: the record says which one, the log
+        // already has the detail, and the caller turns it into plain words.
+        const error = `Could not read the sound in that clip — ${cleanupFailureLabel(analysis.reason)}`;
+        console.error(`[SpeechCleanup] Failed: ${analysis.reason} — ${analysis.detail}`);
+        return {
+          success: false,
+          editsApplied: 0,
+          cuts: [],
+          error,
+          failureReason: analysis.reason,
+          failureDetail: analysis.detail,
+        };
       }
 
       const { edits } = analysis;
@@ -504,7 +575,14 @@ export class SpeechCleanupService {
 
       const applied = await this.applyEdits(videoPath, edits, outputPath);
       if (!applied) {
-        return { success: false, editsApplied: 0, cuts: edits, error: 'Failed to apply edits via FFmpeg' };
+        return {
+          success: false,
+          editsApplied: 0,
+          cuts: edits,
+          error: `Could not write the cuts to the file — ${cleanupFailureLabel('apply_failed')}`,
+          failureReason: 'apply_failed',
+          failureDetail: 'ffmpeg reported an error while trimming and concatenating the kept segments',
+        };
       }
 
       // Upload to R2 if userId provided. `uploadLocalFile` DELETES the file it is
@@ -525,8 +603,15 @@ export class SpeechCleanupService {
       console.log(`[SpeechCleanup] Process complete: ${edits.length} cuts applied`);
       return { success: true, outputPath, r2Key, r2Url, editsApplied: edits.length, cuts: edits };
     } catch (err: any) {
-      console.error('[SpeechCleanup] Process failed:', err.message);
-      return { success: false, editsApplied: 0, cuts: [], error: err.message };
+      console.error(`[SpeechCleanup] Process failed — unknown: ${err?.message || err}`);
+      return {
+        success: false,
+        editsApplied: 0,
+        cuts: [],
+        error: err?.message || 'The edit failed',
+        failureReason: 'unknown',
+        failureDetail: String(err?.stack || err?.message || err),
+      };
     }
   }
 
