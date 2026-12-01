@@ -10,7 +10,9 @@ import { audioAnalyzer } from './audioAnalyzer.js';
 import { r2Storage } from './r2StorageService.js';
 import {
   applyCaptionsToCut,
+  CAPTIONS_OFF_REASON,
   DEFAULT_CAPTION_STYLE,
+  type CaptionStepOptions,
   type CaptionStepResult,
 } from './editCaptionsService.js';
 import { resolveDnaCaptionFont } from './captionFonts.js';
@@ -51,11 +53,23 @@ export interface EditCutRequest {
   /** Local path or http(s) URL of the file the client uploaded. */
   videoPath: string;
   /**
-   * The client's caption picks — font style, colour, size. Presets only; every
-   * value is sanitised against the allowlist in `editCaptionsService`, and
-   * anything unrecognised falls back to the default.
+   * The client's caption picks — font style, colour, size, placement. Presets
+   * only; every value is sanitised against the allowlist in
+   * `editCaptionsService`, and anything unrecognised falls back to the default.
    */
   captionStyle?: CaptionPicks | null;
+  /**
+   * Where the words sit: `top`, `bottom` or `spaced` (words spread down the
+   * frame — the owner's own pick). Sent on its own or inside `captionStyle`; a
+   * value that is not one of the three falls back to `bottom` and the record
+   * says which value it received.
+   */
+  captionPlacement?: string | null;
+  /**
+   * Captions are opt-in, so `false` means the caption step does not run at all
+   * and the cut ships as it is. Absent means on (the card always says which).
+   */
+  captionsEnabled?: boolean;
   /**
    * The font name the client's brand DNA holds — a name the harvest actually
    * READ, never a guess. It only chooses the DEFAULT face; the client's own pick
@@ -71,11 +85,14 @@ export interface CaptionPicks {
   colour?: string;
   color?: string;
   size?: string;
+  placement?: string;
 }
 
 /** What the record says was used, so the row explains the picture. */
 export interface CaptionsOnRecord {
   applied: boolean;
+  /** False when the client turned captions off for this edit. */
+  enabled: boolean;
   font: string;
   fontLabel: string;
   colour: string;
@@ -83,10 +100,14 @@ export interface CaptionsOnRecord {
   colourHex: string;
   size: string;
   sizeLabel: string;
+  placement: string;
+  placementLabel: string;
   cues: number;
   words: number;
   /** Plain words for the client when nothing could be captioned. */
   note?: string;
+  /** Plain words for the card when the placement sent was not one we offer. */
+  placementNote?: string;
   /** The font name the client's DNA holds, when it chose the default face. */
   dnaFont?: string;
   /** Plain words for the card when the DNA name is not a face we can burn in. */
@@ -176,7 +197,11 @@ export interface EditCutDeps {
    * CAPTIONS — their own step, run on the CUT file so the word timings match
    * the picture that ships. Injected so the suite never calls Whisper.
    */
-  captions(cutPath: string, picks: CaptionPicks | null | undefined): Promise<CaptionStepResult>;
+  captions(
+    cutPath: string,
+    picks: CaptionPicks | null | undefined,
+    options?: CaptionStepOptions,
+  ): Promise<CaptionStepResult>;
 }
 
 // ─── Default (production) implementations ───────────────────────────────────
@@ -287,7 +312,8 @@ export const defaultEditCutDeps: EditCutDeps = {
   storage: r2Storage,
   cleanup: speechCleanupService,
   duration: (videoPath: string) => audioAnalyzer.getDuration(videoPath),
-  captions: (cutPath: string, picks: CaptionPicks | null | undefined) => applyCaptionsToCut(cutPath, picks),
+  captions: (cutPath: string, picks: CaptionPicks | null | undefined, options?: CaptionStepOptions) =>
+    applyCaptionsToCut(cutPath, picks, {}, options),
 };
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -374,6 +400,7 @@ export async function runEditCut(
     cuts: [],
     captions: {
       applied: false,
+      enabled: request.captionsEnabled !== false,
       font: DEFAULT_CAPTION_STYLE.font,
       fontLabel: '',
       colour: DEFAULT_CAPTION_STYLE.colour,
@@ -381,6 +408,8 @@ export async function runEditCut(
       colourHex: '',
       size: DEFAULT_CAPTION_STYLE.size,
       sizeLabel: '',
+      placement: DEFAULT_CAPTION_STYLE.placement,
+      placementLabel: '',
       cues: 0,
       words: 0,
     },
@@ -443,25 +472,44 @@ export async function runEditCut(
       request.captionStyle && typeof request.captionStyle === 'object'
         ? (request.captionStyle.font ?? request.captionStyle.fontFamily)
         : undefined;
+    const withPlacement: CaptionPicks | null | undefined =
+      request.captionPlacement !== undefined && request.captionPlacement !== null
+        ? { ...(request.captionStyle || {}), placement: request.captionPlacement }
+        : request.captionStyle;
     const captionPicks: CaptionPicks | null | undefined =
       dnaFont && !clientPickedFont
-        ? { ...(request.captionStyle || {}), font: dnaFont.key }
-        : request.captionStyle;
+        ? { ...(withPlacement || {}), font: dnaFont.key }
+        : withPlacement;
+    const captionsEnabled = request.captionsEnabled !== false;
 
     if (dnaFont) {
       console.log(
         `[EditCut] Caption font default from DNA: "${dnaFont.requested}" → ${dnaFont.family}${dnaFont.exact ? ' (exact)' : ' (closest available)'}`,
       );
     }
+    console.log(
+      `[EditCut] Captions ${captionsEnabled ? 'on' : 'off'}${
+        captionsEnabled ? `, placement sent: ${String(request.captionPlacement ?? captionPicks?.placement ?? 'none')}` : ''
+      }`,
+    );
 
-    const captionStep = await d.captions(cleaned.outputPath, captionPicks);
+    const captionStep = await d.captions(cleaned.outputPath, captionPicks, { captionsEnabled });
     const shippedPath = captionStep.applied ? captionStep.filePath : cleaned.outputPath;
     captionedPath = captionStep.applied && captionStep.filePath !== cleaned.outputPath
       ? captionStep.filePath
       : undefined;
 
+    // A placement that is not one of the three we offer is not a placement: the
+    // words go to the bottom AND the record says which value it received, so the
+    // log never shows a silent default.
+    const rejectedPlacement = captionStep.rejected.find((r) => r.startsWith('placement:'));
+    const placementNote = rejectedPlacement
+      ? `"${rejectedPlacement.slice('placement:'.length)}" is not a caption position we offer, so these captions sit at the bottom.`
+      : undefined;
+
     const captions: CaptionsOnRecord = {
       applied: captionStep.applied,
+      enabled: captionStep.enabled !== false,
       font: captionStep.style.font.key,
       fontLabel: captionStep.style.font.label,
       colour: captionStep.style.colour.key,
@@ -469,6 +517,8 @@ export async function runEditCut(
       colourHex: captionStep.style.colour.hex,
       size: captionStep.style.size.key,
       sizeLabel: captionStep.style.size.label,
+      placement: captionStep.style.placement.key,
+      placementLabel: captionStep.style.placement.label,
       cues: captionStep.cues.length,
       words: captionStep.wordCount,
       // Only when the DNA actually chose the face that was drawn: a note about a
@@ -477,16 +527,25 @@ export async function runEditCut(
       ...(dnaFont && !clientPickedFont
         ? { dnaFont: dnaFont.requested, ...(dnaFont.exact ? {} : { fontNote: dnaFont.note }) }
         : {}),
-      ...(captionStep.applied ? {} : { note: captionStep.reason || 'Captions could not be added to this clip.' }),
+      ...(placementNote ? { placementNote } : {}),
+      ...(captionStep.applied
+        ? {}
+        : {
+            note:
+              captionStep.enabled === false
+                ? CAPTIONS_OFF_REASON
+                : captionStep.reason || 'Captions could not be added to this clip.',
+          }),
     };
 
     if (captionStep.applied) {
       console.log(
-        `[EditCut] Captions burnt in — ${captions.cues} cues, ${captions.fontLabel}/${captions.colourLabel}/${captions.sizeLabel}`,
+        `[EditCut] Captions burnt in — ${captions.cues} cues, ${captions.fontLabel}/${captions.colourLabel}/${captions.sizeLabel}, ${captions.placement} placement`,
       );
     } else {
       console.warn(`[EditCut] Captions not applied: ${captionStep.error || captionStep.reason}`);
     }
+    if (placementNote) console.warn(`[EditCut] ${placementNote}`);
 
     // Publish the cut so the client can download it after this container is gone.
     // (`processVideo` normally uploads already; this covers the path where it did

@@ -4,7 +4,7 @@ import multer from 'multer';
 import path from 'path';
 import { cinemaEngineService } from '../services/cinemaEngineService.js';
 import { editCutService } from '../services/editCutService.js';
-import { CAPTION_COLOURS, CAPTION_SIZES, DEFAULT_CAPTION_STYLE } from '../services/editCaptionsService.js';
+import { CAPTION_COLOURS, CAPTION_PLACEMENTS, CAPTION_SIZES, DEFAULT_CAPTION_STYLE } from '../services/editCaptionsService.js';
 import { captionFontChoices } from '../services/captionFonts.js';
 import { VIDEO_MOODS, isValidMood } from '../services/voiceOptions.js';
 import { usageService, WEEKLY_SCENE_LIMIT, WEEKLY_FACELESS_LIMIT, WEEKLY_TWIN_LIMIT, MONTHLY_DESIGN_LIMIT } from '../services/usageService.js';
@@ -121,6 +121,16 @@ async function readClientDnaFontName(userId: string): Promise<string | null> {
 
   return null;
 }
+/**
+ * Where the words sit, in the words a client reads — never the key the API
+ * carries. `spaced` is the owner's own pick: words spread down the frame.
+ */
+function placementWords(placement: string): string {
+  if (placement === 'top') return 'along the top';
+  if (placement === 'spaced') return 'spread down the frame';
+  return 'along the bottom';
+}
+
 export class CinemaController {
 
   /**
@@ -138,9 +148,15 @@ export class CinemaController {
       fonts: captionFontChoices(),
       colours: Object.values(CAPTION_COLOURS).map((c) => ({ key: c.key, label: c.label, hex: c.hex })),
       sizes: Object.values(CAPTION_SIZES).map((s) => ({ key: s.key, label: s.label })),
+      placements: Object.values(CAPTION_PLACEMENTS).map((p) => ({
+        key: p.key,
+        label: p.label,
+        description: p.description,
+      })),
       defaultFont: DEFAULT_CAPTION_STYLE.font,
       defaultColour: DEFAULT_CAPTION_STYLE.colour,
       defaultSize: DEFAULT_CAPTION_STYLE.size,
+      defaultPlacement: DEFAULT_CAPTION_STYLE.placement,
     });
   }
 
@@ -410,7 +426,7 @@ export class CinemaController {
    */
   async enhanceVideo(req: Request, res: Response): Promise<void> {
     try {
-      const { videoPath, captionStyle, captions: captionPicks } = req.body;
+      const { videoPath, captionStyle, captions: captionPicks, captionPlacement, captionsEnabled } = req.body;
       const userId = resolveUserId(req);
 
       if (!videoPath) {
@@ -422,9 +438,10 @@ export class CinemaController {
         return;
       }
 
-      // The client's three caption choices — font style, colour, size. Presets
-      // only: `editCaptionsService` maps each to a row of its allowlist, so an
-      // unknown value falls back to the default instead of reaching ffmpeg.
+      // The client's caption choices — font style, colour, size and where the
+      // words sit — plus the switch that says whether there are captions at all.
+      // Presets only: `editCaptionsService` maps each to a row of its allowlist,
+      // so an unknown value falls back to the default instead of reaching ffmpeg.
       //
       // When the client picks no font, the font their brand DNA holds chooses
       // the default. The DNA gives a DEFAULT, never an override: a font the
@@ -435,6 +452,8 @@ export class CinemaController {
         userId,
         videoPath,
         captionStyle: captionStyle ?? captionPicks ?? null,
+        captionPlacement: typeof captionPlacement === 'string' ? captionPlacement : null,
+        captionsEnabled: captionsEnabled === undefined ? undefined : captionsEnabled !== false,
         dnaFontName,
       });
 
@@ -476,7 +495,8 @@ export class CinemaController {
             ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter.`
             : 'Nothing to cut in this clip.',
           outcome.captions.applied
-            ? `Captions are on it in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.` +
+            ? `Captions are on it ${placementWords(outcome.captions.placement)}, in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.` +
+              (outcome.captions.placementNote ? ` ${outcome.captions.placementNote}` : '') +
               (outcome.captions.fontNote ? ` ${outcome.captions.fontNote}` : '')
             : outcome.captions.note || '',
           'It is in your Edit box on Operations.',

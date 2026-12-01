@@ -46,6 +46,14 @@ import {
 export type { CaptionFontKey, CaptionFontPreset };
 export type CaptionColourKey = 'white' | 'black' | 'yellow' | 'aqua' | 'pink' | 'lime';
 export type CaptionSizeKey = 'small' | 'medium' | 'large';
+export type CaptionPlacementKey = 'top' | 'bottom' | 'spaced';
+
+export interface CaptionPlacementPreset {
+  key: CaptionPlacementKey;
+  label: string;
+  /** Plain words for the card and the picker. */
+  description: string;
+}
 
 export interface CaptionColourPreset {
   key: CaptionColourKey;
@@ -88,12 +96,36 @@ export const DEFAULT_CAPTION_STYLE = {
   font: DEFAULT_CAPTION_FONT_KEY,
   colour: 'white' as CaptionColourKey,
   size: 'medium' as CaptionSizeKey,
+  /**
+   * Bottom is the shape every caption already had, so a caller that sends no
+   * placement gets exactly the picture it got before. The owner's own pick —
+   * words spread down the frame — is the card's default, sent explicitly.
+   */
+  placement: 'bottom' as CaptionPlacementKey,
 };
+
+/**
+ * Where the words sit. Owner (Dec 1), asked which of three she wanted: "b" —
+ * the words spread down the frame. Three presets, like font/colour/size: the
+ * client sends a key and only the row's own constants reach libass.
+ */
+export const CAPTION_PLACEMENTS: Record<CaptionPlacementKey, CaptionPlacementPreset> = {
+  top: { key: 'top', label: 'Top', description: 'Sits at the top of the frame.' },
+  bottom: { key: 'bottom', label: 'Bottom', description: 'Sits at the bottom of the frame.' },
+  spaced: { key: 'spaced', label: 'Spaced', description: 'Spreads the words down the frame.' },
+};
+
+export const DEFAULT_CAPTION_PLACEMENT: CaptionPlacementKey = DEFAULT_CAPTION_STYLE.placement;
+
+/** The safe band spaced words are drawn inside — platform UI covers the edges. */
+export const SPACED_SAFE_TOP_FRACTION = 0.15;
+export const SPACED_SAFE_BOTTOM_FRACTION = 0.85;
 
 export interface CaptionStyle {
   font: CaptionFontPreset;
   colour: CaptionColourPreset;
   size: CaptionSizePreset;
+  placement: CaptionPlacementPreset;
 }
 
 export interface CaptionStyleResolution {
@@ -134,6 +166,16 @@ function matchSize(value: unknown): CaptionSizeKey | null {
   return null;
 }
 
+function matchPlacement(value: unknown): CaptionPlacementKey | null {
+  if (typeof value !== 'string') return null;
+  const needle = value.trim().toLowerCase();
+  if (!needle) return null;
+  for (const preset of Object.values(CAPTION_PLACEMENTS)) {
+    if (needle === preset.key || needle === preset.label.toLowerCase()) return preset.key;
+  }
+  return null;
+}
+
 /**
  * Turn whatever the client sent into a preset. Anything not on the allowlist
  * falls back to the default AND is reported, so the log says why.
@@ -166,11 +208,18 @@ export function sanitiseCaptionStyle(
   const sizeKey = matchSize(raw.size);
   if (raw.size !== undefined && !sizeKey) rejected.push(`size:${String(raw.size).slice(0, 40)}`);
 
+  const rawPlacement = raw.placement ?? raw.captionPlacement;
+  const placementKey = matchPlacement(rawPlacement);
+  if (rawPlacement !== undefined && !placementKey) {
+    rejected.push(`placement:${String(rawPlacement).slice(0, 40)}`);
+  }
+
   return {
     style: {
       font: CAPTION_FONTS[fontKey ?? fallbackFontKey],
       colour: CAPTION_COLOURS[colourKey ?? DEFAULT_CAPTION_STYLE.colour],
       size: CAPTION_SIZES[sizeKey ?? DEFAULT_CAPTION_STYLE.size],
+      placement: CAPTION_PLACEMENTS[placementKey ?? DEFAULT_CAPTION_PLACEMENT],
     },
     rejected,
   };
@@ -185,7 +234,10 @@ export function describeCaptionStyle(style: CaptionStyle): {
   colourHex: string;
   size: CaptionSizeKey;
   sizeLabel: string;
+  placement: CaptionPlacementKey;
+  placementLabel: string;
 } {
+  const placement = style.placement ?? CAPTION_PLACEMENTS[DEFAULT_CAPTION_PLACEMENT];
   return {
     font: style.font.key,
     fontLabel: style.font.label,
@@ -194,6 +246,8 @@ export function describeCaptionStyle(style: CaptionStyle): {
     colourHex: style.colour.hex,
     size: style.size.key,
     sizeLabel: style.size.label,
+    placement: placement.key,
+    placementLabel: placement.label,
   };
 }
 
@@ -325,6 +379,15 @@ export function assTime(seconds: number): string {
  * The .ass document: one style built ONLY from allowlist constants, and one
  * Dialogue line per cue. PlayRes matches the video so the font size in pixels
  * is the font size on screen.
+ *
+ * Placement is the one thing that changes where the text is DRAWN, never what
+ * it says, how long it stays up or which words it carries:
+ *   bottom — `Alignment 2`, 8% of the frame above the bottom edge (as before);
+ *   top    — `Alignment 8`, 8% below the top edge;
+ *   spaced — one Dialogue line per word, each anchored with `\an5\pos(x,y)` at
+ *            its own height, spread evenly from 15% to 85% of the frame, all
+ *            visible for the whole cue, horizontally centred. Nothing is drawn
+ *            within 8% of either edge, so platform UI never covers a word.
  */
 export function buildAssDocument(
   cues: CaptionCue[],
@@ -338,6 +401,8 @@ export function buildAssDocument(
   const outline = Math.max(2, Math.round(fontSize * 0.06));
   const marginV = Math.round(height * 0.08);
   const marginH = Math.round(width * 0.06);
+  const placement = style.placement?.key ?? DEFAULT_CAPTION_PLACEMENT;
+  const alignment = placement === 'top' ? 8 : placement === 'spaced' ? 5 : 2;
 
   // A dark outline is unreadable on dark text, and vice versa.
   const outlineHex = style.colour.key === 'black' ? '#FFFFFF' : '#000000';
@@ -372,7 +437,7 @@ export function buildAssDocument(
       '1',
       String(outline),
       '0',
-      '2',
+      String(alignment),
       String(marginH),
       String(marginH),
       String(marginV),
@@ -383,9 +448,33 @@ export function buildAssDocument(
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
 
-  const events = cues.map((cue) =>
-    `Dialogue: 0,${assTime(cue.start)},${assTime(cue.end)},Caption,,0,0,0,,${sanitiseCaptionText(cue.text)}`,
-  );
+  const events: string[] = [];
+  for (const cue of cues) {
+    const text = sanitiseCaptionText(cue.text);
+    if (placement !== 'spaced') {
+      events.push(
+        `Dialogue: 0,${assTime(cue.start)},${assTime(cue.end)},Caption,,0,0,0,,${text}`,
+      );
+      continue;
+    }
+
+    const words = text.split(' ').filter(Boolean);
+    if (words.length === 0) continue;
+    const centreX = Math.round(width / 2);
+    const bandTop = height * SPACED_SAFE_TOP_FRACTION;
+    const bandBottom = height * SPACED_SAFE_BOTTOM_FRACTION;
+    words.forEach((word, i) => {
+      // One word sits in the middle of the band; more than one spreads from the
+      // top of the safe band to the bottom of it.
+      const y =
+        words.length === 1
+          ? Math.round(height * 0.5)
+          : Math.round(bandTop + ((bandBottom - bandTop) * i) / (words.length - 1));
+      events.push(
+        `Dialogue: 0,${assTime(cue.start)},${assTime(cue.end)},Caption,,0,0,0,,{\\an5\\pos(${centreX},${y})}${word}`,
+      );
+    });
+  }
 
   return `${header.concat(events).join('\n')}\n`;
 }
@@ -643,6 +732,8 @@ export const defaultCaptionStepDeps: CaptionStepDeps = {
 export interface CaptionStepResult {
   /** True only when captions are actually drawn into `filePath`. */
   applied: boolean;
+  /** False when the client switched captions off — the step never ran. */
+  enabled: boolean;
   /** The file that should ship — captioned when applied, the cut otherwise. */
   filePath: string;
   cues: CaptionCue[];
@@ -654,27 +745,47 @@ export interface CaptionStepResult {
   error?: string;
 }
 
+/** What the client said about captions at all: on, or off. */
+export interface CaptionStepOptions {
+  /** `false` means the caption step does not run: the cut file ships as it is. */
+  captionsEnabled?: boolean;
+}
+
+/** The exact words the card and the chat say when she turned captions off. */
+export const CAPTIONS_OFF_REASON = 'No captions — you turned them off.';
+
 /**
  * Caption the CUT file. Runs on what the cut produced, so the timings match the
  * picture that ships. If nothing can be captioned the cut still ships — but it
  * ships uncaptioned and the record says so, rather than a label promising
  * captions over a video with none.
+ *
+ * `options.captionsEnabled === false` is the client's switch: the step does not
+ * run at all (no transcription, no burn) and the cut ships untouched.
  */
 export async function applyCaptionsToCut(
   cutPath: string,
   rawStyle?: unknown,
   deps: Partial<CaptionStepDeps> = {},
+  options: CaptionStepOptions = {},
 ): Promise<CaptionStepResult> {
   const d: CaptionStepDeps = { ...defaultCaptionStepDeps, ...deps };
   const { style, rejected } = sanitiseCaptionStyle(rawStyle);
+  const enabled = options.captionsEnabled !== false;
   const base: CaptionStepResult = {
     applied: false,
+    enabled,
     filePath: cutPath,
     cues: [],
     wordCount: 0,
     style,
     rejected,
   };
+
+  if (!enabled) {
+    console.log('[EditCaptions] Off — the client turned captions off, so the cut ships as it is');
+    return { ...base, reason: CAPTIONS_OFF_REASON };
+  }
 
   let audioPath: string | null = null;
   try {
@@ -689,7 +800,12 @@ export async function applyCaptionsToCut(
       return { ...base, reason: 'We could not make out any words in this clip, so no captions were added.' };
     }
 
-    const burn = await d.burn(cutPath, words, { font: style.font.key, colour: style.colour.key, size: style.size.key });
+    const burn = await d.burn(cutPath, words, {
+      font: style.font.key,
+      colour: style.colour.key,
+      size: style.size.key,
+      placement: style.placement.key,
+    });
     if (!burn.success || !burn.outputPath) {
       return {
         ...base,
@@ -701,16 +817,20 @@ export async function applyCaptionsToCut(
     }
 
     console.log(
-      `[EditCaptions] ${burn.cues.length} cues drawn in (${burn.style.font.label}, ${burn.style.colour.label}, ${burn.style.size.label})`,
+      `[EditCaptions] ${burn.cues.length} cues drawn in (${burn.style.font.label}, ${burn.style.colour.label}, ${burn.style.size.label}, ${burn.style.placement.key})`,
     );
 
     return {
       applied: true,
+      enabled: true,
       filePath: burn.outputPath,
       cues: burn.cues,
       wordCount: burn.wordCount,
       style: burn.style,
-      rejected: burn.rejected,
+      // The step resolved the picks before the burn did, so a value the step
+      // rejected (an unknown placement, say) is still reported here — the burn
+      // only ever sees the resolved keys and would have nothing to reject.
+      rejected: Array.from(new Set([...rejected, ...burn.rejected])),
     };
   } catch (err: any) {
     return { ...base, error: err?.message || String(err), reason: 'We could not draw the captions onto this clip, so it is here without them.' };
