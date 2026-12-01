@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import multer from 'multer';
 import path from 'path';
 import { cinemaEngineService } from '../services/cinemaEngineService.js';
+import { editCutService } from '../services/editCutService.js';
 import { VIDEO_MOODS, isValidMood } from '../services/voiceOptions.js';
 import { usageService, WEEKLY_SCENE_LIMIT, WEEKLY_FACELESS_LIMIT, WEEKLY_TWIN_LIMIT, MONTHLY_DESIGN_LIMIT } from '../services/usageService.js';
 import { isTwinUnavailableError, twinRefusalBody } from '../services/twinAccess.js';
@@ -314,36 +315,66 @@ export class CinemaController {
 
   /**
    * POST /api/cinema/enhance-video
-   * Apply AI Empire Style enhancement to an uploaded video.
+   * Cut the uploaded video down — fillers, dead air and false starts out, half a
+   * second of air kept before speech resumes (owner, Nov 30).
+   *
+   * This used to run a colour grade (`cinemaEngineService.enhanceRawVideo`) and
+   * nothing else: the speech cleanup engine existed but no upload path reached
+   * it, so a client's "edit" never removed a word. It now runs the real cut, and
+   * `editCutService` files the result in the Operations Edit box with a
+   * permanent download link.
    */
   async enhanceVideo(req: Request, res: Response): Promise<void> {
     try {
       const { videoPath } = req.body;
-      const userId = resolveUserId(req) || 'system';
+      const userId = resolveUserId(req);
 
       if (!videoPath) {
         res.status(400).json({ error: 'videoPath is required' });
         return;
       }
+      if (!userId) {
+        res.status(401).json({ error: 'Sign in to edit a video' });
+        return;
+      }
 
-      const result = await cinemaEngineService.enhanceRawVideo(userId, videoPath);
+      const outcome = await editCutService.runEditCut({ userId, videoPath });
 
-      // Save to creations table so it shows up in Operations page
-      if (result.status === 'completed' && result.videoUrl) {
-        await db.insert(schema.creations).values({
-          id: uuidv4(),
-          userId,
-          type: 'enhanced_video',
-          title: `Enhanced - ${path.basename(result.videoUrl || videoPath)}`,
-          status: 'completed',
-          fileUrl: result.videoUrl,
-          metadata: { sourceVideo: videoPath },
-        }).onConflictDoNothing();
+      if (outcome.status !== 'completed') {
+        res.status(500).json({
+          success: false,
+          error: outcome.error || 'The edit failed',
+          asset: { id: outcome.editId, videoUrl: '', status: 'failed', error: outcome.error || 'The edit failed' },
+        });
+        return;
       }
 
       res.json({
-        success: result.status === 'completed',
-        asset: result,
+        success: true,
+        asset: {
+          id: outcome.editId,
+          videoUrl: outcome.videoUrl,
+          status: 'completed',
+          metadata: {
+            cutsApplied: outcome.cutsApplied,
+            removedSeconds: outcome.removedSeconds,
+            originalDurationSeconds: outcome.originalDurationSeconds,
+            deliveredDurationSeconds: outcome.deliveredDurationSeconds,
+            pass: outcome.pass,
+          },
+        },
+        edit: {
+          approvalId: outcome.approvalId,
+          downloadUrl: outcome.downloadUrl,
+          originalUrl: outcome.originalUrl,
+          cutsApplied: outcome.cutsApplied,
+          removedSeconds: outcome.removedSeconds,
+          pass: outcome.pass,
+        },
+        message:
+          outcome.cutsApplied > 0
+            ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter. It is in your Edit box on Operations.`
+            : 'Nothing to cut in this clip — it is unchanged and in your Edit box on Operations.',
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message });

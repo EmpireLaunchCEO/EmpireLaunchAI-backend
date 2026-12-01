@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
+import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { aiRouter, RouterDecision } from '../services/aiRouter.js';
 import { mediaUrlsFromPayload } from '../services/approvalPayloadRefresh.js';
@@ -413,6 +414,10 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
       }
 
       case 'video_editing': {
+        // The id is needed by the first log line of this branch — declaring it
+        // further down (next to the approval insert) threw a temporal-dead-zone
+        // ReferenceError BEFORE any work ran, so an edit always 500'd.
+        const creationId = uuidv4();
         const sourceVideo = attachments?.[0] || decision.parameters.sourceVideo;
         if (sourceVideo) {
           try {
@@ -429,9 +434,13 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
             if (wantsCleanup) {
               console.log('[StudioRoute] Cleanup intent detected — running speech cleanup pipeline');
               try {
+                // NEVER overwrite the client's own file (owner, Nov 30): the cut
+                // lands in a separate temp file and the original stays intact.
+                const cleanupOutput = path.join(process.cwd(), 'temp', 'cleanup', `studio_${creationId}.mp4`);
+                fs.mkdirSync(path.dirname(cleanupOutput), { recursive: true });
                 const cleanupResult = await renderingEngine.renderWithCleanup(
                   sourceVideo,
-                  sourceVideo, // overwrite in place
+                  cleanupOutput,
                   uid,
                 );
                 if (cleanupResult.success) {
@@ -460,7 +469,6 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
               } as StudioResponse);
             }
 
-            const creationId = uuidv4();
             for (const out of renderResult.outputs) {
               assets.push({
                 type: 'video',
@@ -506,6 +514,9 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
       }
 
       case 'final_rendering': {
+        // Same use-before-declaration as the edit branch above: the log line
+        // below read `creationId` before it was declared, so it threw first.
+        const creationId = uuidv4();
         const sourceVideo = attachments?.[0] || decision.parameters.sourceVideo;
         if (sourceVideo) {
           try {
@@ -525,7 +536,6 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
               } as StudioResponse);
             }
 
-            const creationId = uuidv4();
             const aiProvider = 'FFmpeg';
             for (const out of renderResult.outputs) {
               assets.push({

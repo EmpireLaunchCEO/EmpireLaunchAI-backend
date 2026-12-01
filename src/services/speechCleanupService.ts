@@ -27,6 +27,7 @@ export interface CleanupResult {
   success: boolean;
   outputPath?: string;
   r2Key?: string;
+  r2Url?: string;
   editsApplied: number;
   cuts: EditDecision[];
   error?: string;
@@ -62,6 +63,20 @@ export const AIR_BEFORE_SPEECH_SECONDS = 0.5;
  */
 export const PAUSE_TRIM_THRESHOLD_SECONDS = 1.0;
 
+/**
+ * Owner, Nov 30: "if they see they want the edit tighter, or a breath taken once
+ * the video started it should be able to be cut further." A SECOND pass lowers
+ * the threshold into breath territory (0.6s–1.0s gaps) while the half second of
+ * air before speech stays untouched — so the second pass is strictly tighter
+ * than the first, never a different edit.
+ */
+export const FURTHER_PASS_PAUSE_THRESHOLD_SECONDS = 0.6;
+
+export interface CleanupOptions {
+  /** Gap length that counts as frozen space on this pass (default 1.0s). */
+  pauseThresholdSeconds?: number;
+}
+
 // ─── Speech Cleanup Service ─────────────────────────────────────────────────
 
 /**
@@ -83,11 +98,12 @@ export class SpeechCleanupService {
   /**
    * Full analysis: extract audio, transcribe, detect silences, build EDL.
    */
-  async analyzeVideo(videoPath: string): Promise<{
+  async analyzeVideo(videoPath: string, options: CleanupOptions = {}): Promise<{
     transcription: Awaited<ReturnType<typeof transcriptionService.transcribe>>;
     silences: SilenceRegion[];
     edits: EditDecision[];
   } | null> {
+    const pauseThreshold = options.pauseThresholdSeconds ?? PAUSE_TRIM_THRESHOLD_SECONDS;
     // 1. Extract audio
     const audioPath = await audioAnalyzer.extractAudio(videoPath);
     if (!audioPath) {
@@ -104,7 +120,7 @@ export class SpeechCleanupService {
     }
 
     // 3. Detect silences
-    const silences = await audioAnalyzer.detectSilences(audioPath, PAUSE_TRIM_THRESHOLD_SECONDS);
+    const silences = await audioAnalyzer.detectSilences(audioPath, pauseThreshold);
 
     // 4. Build Edit Decision List (needs audioPath for Pass D: noise detection)
     const edits = await this.buildEditDecisionList(transcription.words, silences, audioPath);
@@ -337,7 +353,7 @@ export class SpeechCleanupService {
   ): EditDecision[] {
     if (words.length === 0 || cuts.length === 0) return cuts;
 
-    return cuts.map(cut => {
+    const snapped = cuts.map(cut => {
       const next = words.find(w => w.start >= cut.cutEnd - 0.05);
       if (!next) return cut; // nothing is spoken after this cut
       const airStart = next.start - air;
@@ -349,6 +365,25 @@ export class SpeechCleanupService {
         reason: `${cut.reason}; ${air.toFixed(1)}s of air kept before speech`,
       };
     });
+
+    // Two cuts with NOTHING SPOKEN between them are one hole, not two: keeping
+    // half a second in front of each would stack into a full second of frozen
+    // space — exactly the dead air the owner asked to be deleted. Merge them, so
+    // the half second is kept once, in front of the word that follows.
+    const merged: EditDecision[] = [];
+    for (const cut of snapped) {
+      const prev = merged[merged.length - 1];
+      if (prev && cut.cutStart > prev.cutEnd) {
+        const spokenBetween = words.some(w => w.start >= prev.cutEnd - 0.02 && w.start < cut.cutStart - 0.02);
+        if (!spokenBetween) {
+          prev.cutEnd = Math.max(prev.cutEnd, cut.cutEnd);
+          prev.reason = `${prev.reason}; ${cut.reason}`;
+          continue;
+        }
+      }
+      merged.push({ ...cut });
+    }
+    return merged;
   }
 
   /**
@@ -450,12 +485,12 @@ export class SpeechCleanupService {
   /**
    * Full pipeline: analyze a video, build EDL, apply cuts.
    */
-  async processVideo(videoPath: string, userId?: string): Promise<CleanupResult> {
+  async processVideo(videoPath: string, userId?: string, options: CleanupOptions = {}): Promise<CleanupResult> {
     const taskId = uuidv4().slice(0, 8);
     const outputPath = path.join(this.tempDir, `cleaned_${taskId}.mp4`);
 
     try {
-      const analysis = await this.analyzeVideo(videoPath);
+      const analysis = await this.analyzeVideo(videoPath, options);
       if (!analysis) {
         return { success: false, editsApplied: 0, cuts: [], error: 'Analysis failed — could not extract or transcribe audio' };
       }
@@ -472,15 +507,23 @@ export class SpeechCleanupService {
         return { success: false, editsApplied: 0, cuts: edits, error: 'Failed to apply edits via FFmpeg' };
       }
 
-      // Upload to R2 if userId provided
+      // Upload to R2 if userId provided. `uploadLocalFile` DELETES the file it is
+      // handed (it is written for throw-away uploads), so it is handed a COPY —
+      // otherwise the caller's own output vanishes the moment R2 is available.
       let r2Key: string | undefined;
+      let r2Url: string | undefined;
       if (userId && r2Storage.isAvailable) {
-        const r2Result = await r2Storage.uploadLocalFile(outputPath, userId, 'edits', 'video/mp4');
-        if (r2Result.r2Key) r2Key = r2Result.r2Key;
+        const uploadCopy = path.join(this.tempDir, `upload_${taskId}.mp4`);
+        fs.copyFileSync(outputPath, uploadCopy);
+        const r2Result = await r2Storage.uploadLocalFile(uploadCopy, userId, 'edits', 'video/mp4');
+        if (r2Result.r2Key) {
+          r2Key = r2Result.r2Key;
+          r2Url = r2Result.url;
+        }
       }
 
       console.log(`[SpeechCleanup] Process complete: ${edits.length} cuts applied`);
-      return { success: true, outputPath, r2Key, editsApplied: edits.length, cuts: edits };
+      return { success: true, outputPath, r2Key, r2Url, editsApplied: edits.length, cuts: edits };
     } catch (err: any) {
       console.error('[SpeechCleanup] Process failed:', err.message);
       return { success: false, editsApplied: 0, cuts: [], error: err.message };
