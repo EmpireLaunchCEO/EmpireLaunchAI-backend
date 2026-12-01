@@ -326,7 +326,7 @@ export class CinemaController {
    */
   async enhanceVideo(req: Request, res: Response): Promise<void> {
     try {
-      const { videoPath } = req.body;
+      const { videoPath, captionStyle, captions: captionPicks } = req.body;
       const userId = resolveUserId(req);
 
       if (!videoPath) {
@@ -338,7 +338,14 @@ export class CinemaController {
         return;
       }
 
-      const outcome = await editCutService.runEditCut({ userId, videoPath });
+      // The client's three caption choices — font style, colour, size. Presets
+      // only: `editCaptionsService` maps each to a row of its allowlist, so an
+      // unknown value falls back to the default instead of reaching ffmpeg.
+      const outcome = await editCutService.runEditCut({
+        userId,
+        videoPath,
+        captionStyle: captionStyle ?? captionPicks ?? null,
+      });
 
       if (outcome.status !== 'completed') {
         res.status(500).json({
@@ -361,6 +368,7 @@ export class CinemaController {
             originalDurationSeconds: outcome.originalDurationSeconds,
             deliveredDurationSeconds: outcome.deliveredDurationSeconds,
             pass: outcome.pass,
+            captions: outcome.captions,
           },
         },
         edit: {
@@ -370,11 +378,19 @@ export class CinemaController {
           cutsApplied: outcome.cutsApplied,
           removedSeconds: outcome.removedSeconds,
           pass: outcome.pass,
+          captions: outcome.captions,
         },
-        message:
+        message: [
           outcome.cutsApplied > 0
-            ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter. It is in your Edit box on Operations.`
-            : 'Nothing to cut in this clip — it is unchanged and in your Edit box on Operations.',
+            ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter.`
+            : 'Nothing to cut in this clip.',
+          outcome.captions.applied
+            ? `Captions are on it in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.`
+            : outcome.captions.note || '',
+          'It is in your Edit box on Operations.',
+        ]
+          .filter(Boolean)
+          .join(' '),
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message });

@@ -9,6 +9,11 @@ import { db, schema } from '../db/index.js';
 import { audioAnalyzer } from './audioAnalyzer.js';
 import { r2Storage } from './r2StorageService.js';
 import {
+  applyCaptionsToCut,
+  DEFAULT_CAPTION_STYLE,
+  type CaptionStepResult,
+} from './editCaptionsService.js';
+import {
   speechCleanupService,
   AIR_BEFORE_SPEECH_SECONDS,
   PAUSE_TRIM_THRESHOLD_SECONDS,
@@ -44,6 +49,35 @@ export interface EditCutRequest {
   userId: string;
   /** Local path or http(s) URL of the file the client uploaded. */
   videoPath: string;
+  /**
+   * The client's caption picks — font style, colour, size. Presets only; every
+   * value is sanitised against the allowlist in `editCaptionsService`, and
+   * anything unrecognised falls back to the default.
+   */
+  captionStyle?: CaptionPicks | null;
+}
+
+export interface CaptionPicks {
+  font?: string;
+  colour?: string;
+  color?: string;
+  size?: string;
+}
+
+/** What the record says was used, so the row explains the picture. */
+export interface CaptionsOnRecord {
+  applied: boolean;
+  font: string;
+  fontLabel: string;
+  colour: string;
+  colourLabel: string;
+  colourHex: string;
+  size: string;
+  sizeLabel: string;
+  cues: number;
+  words: number;
+  /** Plain words for the client when nothing could be captioned. */
+  note?: string;
 }
 
 export interface EditCutOutcome {
@@ -62,6 +96,8 @@ export interface EditCutOutcome {
   deliveredDurationSeconds: number;
   removedSeconds: number;
   cuts: EditDecision[];
+  /** Captions, burnt in after the cut. */
+  captions: CaptionsOnRecord;
   error?: string;
 }
 
@@ -90,6 +126,7 @@ export interface EditRecord {
   deliveredDurationSeconds: number;
   removedSeconds: number;
   pauseThresholdSeconds: number;
+  captions: CaptionsOnRecord;
 }
 
 /** Everything this service touches outside its own process, swappable for tests. */
@@ -122,6 +159,11 @@ export interface EditCutDeps {
     }>;
   };
   duration(videoPath: string): Promise<number>;
+  /**
+   * CAPTIONS — their own step, run on the CUT file so the word timings match
+   * the picture that ships. Injected so the suite never calls Whisper.
+   */
+  captions(cutPath: string, picks: CaptionPicks | null | undefined): Promise<CaptionStepResult>;
 }
 
 // ─── Default (production) implementations ───────────────────────────────────
@@ -180,6 +222,7 @@ async function defaultRecordEdit(record: EditRecord): Promise<{ creationId: stri
         cutsApplied: record.cutsApplied,
         removedSeconds: record.removedSeconds,
         pauseThresholdSeconds: record.pauseThresholdSeconds,
+        captions: record.captions,
       },
     })
     .onConflictDoNothing();
@@ -206,6 +249,10 @@ async function defaultRecordEdit(record: EditRecord): Promise<{ creationId: stri
         originalDurationSeconds: record.originalDurationSeconds,
         deliveredDurationSeconds: record.deliveredDurationSeconds,
         pauseThresholdSeconds: record.pauseThresholdSeconds,
+        // The label may say "Cuts, Captions" only when the captions are really
+        // in the picture — this field is what the card reads.
+        captions: record.captions,
+        captionsApplied: record.captions.applied,
         cuts: record.cuts.slice(0, 25).map((c) => ({
           start: Number(c.cutStart.toFixed(2)),
           end: Number(c.cutEnd.toFixed(2)),
@@ -227,6 +274,7 @@ export const defaultEditCutDeps: EditCutDeps = {
   storage: r2Storage,
   cleanup: speechCleanupService,
   duration: (videoPath: string) => audioAnalyzer.getDuration(videoPath),
+  captions: (cutPath: string, picks: CaptionPicks | null | undefined) => applyCaptionsToCut(cutPath, picks),
 };
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -295,6 +343,9 @@ export async function runEditCut(
   const approvalId = uuidv4();
   const downloadUrl = `/api/studio/download/${editId}`;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `edit-cut-${editId.slice(0, 8)}-`));
+  // Declared out here so the cleanup in `finally` can see them.
+  let captionedPath: string | undefined;
+  let outputPublished = false;
 
   const failure = (error: string): EditCutOutcome => ({
     status: 'failed',
@@ -308,6 +359,18 @@ export async function runEditCut(
     deliveredDurationSeconds: 0,
     removedSeconds: 0,
     cuts: [],
+    captions: {
+      applied: false,
+      font: DEFAULT_CAPTION_STYLE.font,
+      fontLabel: '',
+      colour: DEFAULT_CAPTION_STYLE.colour,
+      colourLabel: '',
+      colourHex: '',
+      size: DEFAULT_CAPTION_STYLE.size,
+      sizeLabel: '',
+      cues: 0,
+      words: 0,
+    },
     error,
   });
 
@@ -352,29 +415,66 @@ export async function runEditCut(
       return failure(cleaned.error || 'The cut could not be applied to this file');
     }
 
+    // ── CAPTIONS — their own step, on the CUT file ──────────────────────────
+    // The cut has already removed words, so the timings must come from the file
+    // that ships, never from the upload. If nothing can be captioned the cut
+    // still ships — uncaptioned, with the reason on the record, never a label
+    // promising captions over a video with none.
+    const captionStep = await d.captions(cleaned.outputPath, request.captionStyle);
+    const shippedPath = captionStep.applied ? captionStep.filePath : cleaned.outputPath;
+    captionedPath = captionStep.applied && captionStep.filePath !== cleaned.outputPath
+      ? captionStep.filePath
+      : undefined;
+
+    const captions: CaptionsOnRecord = {
+      applied: captionStep.applied,
+      font: captionStep.style.font.key,
+      fontLabel: captionStep.style.font.label,
+      colour: captionStep.style.colour.key,
+      colourLabel: captionStep.style.colour.label,
+      colourHex: captionStep.style.colour.hex,
+      size: captionStep.style.size.key,
+      sizeLabel: captionStep.style.size.label,
+      cues: captionStep.cues.length,
+      words: captionStep.wordCount,
+      ...(captionStep.applied ? {} : { note: captionStep.reason || 'Captions could not be added to this clip.' }),
+    };
+
+    if (captionStep.applied) {
+      console.log(
+        `[EditCut] Captions burnt in — ${captions.cues} cues, ${captions.fontLabel}/${captions.colourLabel}/${captions.sizeLabel}`,
+      );
+    } else {
+      console.warn(`[EditCut] Captions not applied: ${captionStep.error || captionStep.reason}`);
+    }
+
     // Publish the cut so the client can download it after this container is gone.
     // (`processVideo` normally uploads already; this covers the path where it did
     // not, so the card never carries a container path that dies at a deploy.)
-    let outputR2Key = cleaned.r2Key;
-    let outputR2Url = cleaned.r2Url;
+    // Publish the file that SHIPS. When captions were drawn in, the object the
+    // cleanup uploaded is the uncaptioned cut — using it would publish a video
+    // with no captions while the record says there are some.
+    let outputR2Key = captionStep.applied ? undefined : cleaned.r2Key;
+    let outputR2Url = captionStep.applied ? undefined : cleaned.r2Url;
     if (!outputR2Key && d.storage.isAvailable) {
       const publishCopy = path.join(workDir, 'cut-upload.mp4');
-      fs.copyFileSync(cleaned.outputPath, publishCopy);
+      fs.copyFileSync(shippedPath, publishCopy);
       const stored = await d.storage.uploadLocalFile(publishCopy, request.userId, 'edit/cuts', 'video/mp4');
       outputR2Key = stored.r2Key;
       outputR2Url = stored.url;
     }
+    outputPublished = !!outputR2Url;
 
-    const outputSha256 = sha256File(cleaned.outputPath);
+    const outputSha256 = sha256File(shippedPath);
     const originalDurationSeconds = await d.duration(sourceLocal);
-    const deliveredDurationSeconds = await d.duration(cleaned.outputPath);
+    const deliveredDurationSeconds = await d.duration(shippedPath);
     const cutsApplied = cleaned.editsApplied;
     const removedSeconds = Math.max(0, Number((originalDurationSeconds - deliveredDurationSeconds).toFixed(2)));
-    const videoUrl = outputR2Url || cleaned.outputPath;
+    const videoUrl = outputR2Url || shippedPath;
 
     const title = pass > 1
-      ? `Cut tighter — pass ${pass}, ${cutsApplied} cut${cutsApplied === 1 ? '' : 's'}`
-      : `Cut — ${cutsApplied} cut${cutsApplied === 1 ? '' : 's'}, ${removedSeconds.toFixed(1)}s tighter`;
+      ? `Cut tighter — pass ${pass}, ${cutsApplied} cut${cutsApplied === 1 ? '' : 's'}${captions.applied ? ', captions' : ''}`
+      : `Cut — ${cutsApplied} cut${cutsApplied === 1 ? '' : 's'}, ${removedSeconds.toFixed(1)}s tighter${captions.applied ? ', captions' : ''}`;
 
     await d.recordEdit({
       userId: request.userId,
@@ -395,10 +495,12 @@ export async function runEditCut(
       deliveredDurationSeconds,
       removedSeconds,
       pauseThresholdSeconds,
+      captions,
     });
 
     console.log(
-      `[EditCut] Done — pass ${pass}, ${cutsApplied} cuts, ${originalDurationSeconds.toFixed(1)}s → ${deliveredDurationSeconds.toFixed(1)}s`,
+      `[EditCut] Done — pass ${pass}, ${cutsApplied} cuts, ${originalDurationSeconds.toFixed(1)}s → ${deliveredDurationSeconds.toFixed(1)}s`
+        + `${captions.applied ? `, ${captions.cues} caption cues` : ', no captions'}`,
     );
 
     return {
@@ -414,11 +516,17 @@ export async function runEditCut(
       deliveredDurationSeconds,
       removedSeconds,
       cuts: cleaned.cuts,
+      captions,
     };
   } catch (err: any) {
     console.error('[EditCut] Failed:', err?.message || err);
     return failure(err?.message || 'The edit failed');
   } finally {
+    // The captioned file is an intermediate once it is published; if storage was
+    // not available it IS the deliverable, so it stays.
+    try {
+      if (captionedPath && outputPublished) fs.rmSync(captionedPath, { force: true });
+    } catch {}
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
   }
 }

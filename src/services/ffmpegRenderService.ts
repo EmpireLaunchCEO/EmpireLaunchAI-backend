@@ -3,6 +3,12 @@ import sharp from 'sharp';
 import path from 'path';
 import fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
+import {
+  buildAssDocument,
+  buildCaptionCues,
+  sanitiseCaptionStyle,
+  type CaptionCue,
+} from './editCaptionsService.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -20,7 +26,10 @@ export interface RenderConfig {
   platforms?: string[];         // Which platforms to render for (default: all)
   enableWatermark?: boolean;
   watermarkUrl?: string;
+  /** Burned into the picture — rendered by `editCaptionsService`'s ASS builder. */
   subtitles?: { text: string; start: number; end: number }[];
+  /** Optional caption presets; defaults apply when absent. */
+  captionStyle?: { font?: string; colour?: string; color?: string; size?: string };
   titleOverlay?: string;
   callToAction?: string;
   normalizeAudio?: boolean;
@@ -118,6 +127,39 @@ export class FfmpegRenderService {
   /**
    * Render a single platform version.
    */
+  /**
+   * `RenderConfig.subtitles` used to be declared and never drawn. This writes
+   * the cues as an .ass file next to the output and returns the filter that
+   * burns them in (null when there is nothing to draw).
+   */
+  private buildSubtitleFilter(outputPath: string, config: RenderConfig, manifest: PlatformManifest): string | null {
+    const entries = config.subtitles || [];
+    if (entries.length === 0) return null;
+
+    const cues: CaptionCue[] = buildCaptionCues(
+      entries.flatMap((e) =>
+        String(e.text || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((word, i, all) => ({
+            text: word,
+            start: Number(e.start) + ((Number(e.end) - Number(e.start)) * i) / Math.max(1, all.length),
+            end: Number(e.start) + ((Number(e.end) - Number(e.start)) * (i + 1)) / Math.max(1, all.length),
+            confidence: 1,
+          })),
+      ),
+    );
+    if (cues.length === 0) return null;
+
+    const { style } = sanitiseCaptionStyle(config.captionStyle);
+    const assPath = path.join(path.dirname(outputPath), `captions_${uuidv4().slice(0, 8)}.ass`);
+    fs.writeFileSync(assPath, buildAssDocument(cues, style, manifest.resolution.width, manifest.resolution.height), 'utf8');
+
+    // An absolute path inside a filtergraph: escape what the graph parser reads.
+    const escaped = assPath.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    return `ass=filename='${escaped}'`;
+  }
+
   private async renderForPlatform(
     sourcePath: string,
     outputPath: string,
@@ -148,6 +190,9 @@ export class FfmpegRenderService {
         const escaped = config.callToAction.replace(/[:\/\\]/g, '\\$&');
         filters.push(`drawtext=text='${escaped}':fontsize=36:fontcolor=yellow:x=(w-text_w)/2:y=h-80`);
       }
+
+      const subtitleFilter = this.buildSubtitleFilter(outputPath, config, manifest);
+      if (subtitleFilter) filters.push(subtitleFilter);
 
       if (filters.length > 0) {
         command = command.videoFilters(filters);

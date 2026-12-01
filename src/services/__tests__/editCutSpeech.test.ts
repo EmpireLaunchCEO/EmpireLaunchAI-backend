@@ -296,7 +296,9 @@ test('the edit route reaches the real cleanup and the operations card, and the i
 
   // 1. The upload path calls the cut (it used to only colour-grade).
   assert.match(controller, /import \{ editCutService \} from '\.\.\/services\/editCutService\.js';/);
-  assert.match(controller, /editCutService\.runEditCut\(\{ userId, videoPath \}\)/);
+  // The call now also carries the client's caption picks (captions are the step
+  // after the cut), so the assertion reads the arguments rather than one line.
+  assert.match(controller, /editCutService\.runEditCut\(\{[\s\S]{0,120}?userId,[\s\S]{0,80}?videoPath/);
   assert.ok(!/enhanceRawVideo\(/.test(controller), 'the colour-grade-only path must no longer be what an edit runs');
 
   // 2. The cut reaches the EXISTING engine, not a second implementation.
