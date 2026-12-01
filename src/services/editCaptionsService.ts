@@ -5,6 +5,15 @@ import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { audioAnalyzer } from './audioAnalyzer.js';
 import { transcriptionService, type WordTimestamp } from './transcriptionService.js';
+import {
+  CAPTION_FONTS,
+  CAPTION_FONT_KEYS,
+  DEFAULT_CAPTION_FONT_KEY,
+  captionFontsDir,
+  faceIsInstalled,
+  type CaptionFontKey,
+  type CaptionFontPreset,
+} from './captionFonts.js';
 
 /**
  * EDIT — CAPTIONS, their own step, after the cut.
@@ -34,17 +43,9 @@ import { transcriptionService, type WordTimestamp } from './transcriptionService
 // filter argument. Nothing a client sends is ever passed through: their value
 // selects a ROW from these tables, and only the row's own constants are used.
 
-export type CaptionFontKey = 'clean' | 'classic' | 'typewriter';
+export type { CaptionFontKey, CaptionFontPreset };
 export type CaptionColourKey = 'white' | 'black' | 'yellow' | 'aqua' | 'pink' | 'lime';
 export type CaptionSizeKey = 'small' | 'medium' | 'large';
-
-export interface CaptionFontPreset {
-  key: CaptionFontKey;
-  label: string;
-  /** libass family name — must exist in the image (`fonts-dejavu-core`). */
-  family: string;
-  bold: boolean;
-}
 
 export interface CaptionColourPreset {
   key: CaptionColourKey;
@@ -59,11 +60,13 @@ export interface CaptionSizePreset {
   heightFraction: number;
 }
 
-export const CAPTION_FONTS: Record<CaptionFontKey, CaptionFontPreset> = {
-  clean: { key: 'clean', label: 'Clean', family: 'DejaVu Sans', bold: true },
-  classic: { key: 'classic', label: 'Classic', family: 'DejaVu Serif', bold: true },
-  typewriter: { key: 'typewriter', label: 'Typewriter', family: 'DejaVu Sans Mono', bold: true },
-};
+/**
+ * The faces the client can choose from: six open-licence Google Fonts shipped in
+ * the image, then the three DejaVu faces that already shipped as the fallback
+ * tier. Defined once, in `captionFonts`, because the DNA mapping and the picker
+ * must read the same list — two lists would drift.
+ */
+export { CAPTION_FONTS, CAPTION_FONT_KEYS, DEFAULT_CAPTION_FONT_KEY };
 
 export const CAPTION_COLOURS: Record<CaptionColourKey, CaptionColourPreset> = {
   white: { key: 'white', label: 'White', hex: '#FFFFFF' },
@@ -82,7 +85,7 @@ export const CAPTION_SIZES: Record<CaptionSizeKey, CaptionSizePreset> = {
 
 /** What a client gets when they pick nothing. */
 export const DEFAULT_CAPTION_STYLE = {
-  font: 'clean' as CaptionFontKey,
+  font: DEFAULT_CAPTION_FONT_KEY,
   colour: 'white' as CaptionColourKey,
   size: 'medium' as CaptionSizeKey,
 };
@@ -134,10 +137,21 @@ function matchSize(value: unknown): CaptionSizeKey | null {
 /**
  * Turn whatever the client sent into a preset. Anything not on the allowlist
  * falls back to the default AND is reported, so the log says why.
+ *
+ * `options.defaultFontKey` is the face the client's DNA chose. It is a KEY from
+ * the same allowlist — never a name — so the DNA can move the default without
+ * ever widening what reaches the renderer.
  */
-export function sanitiseCaptionStyle(input?: unknown): CaptionStyleResolution {
+export function sanitiseCaptionStyle(
+  input?: unknown,
+  options: { defaultFontKey?: CaptionFontKey } = {},
+): CaptionStyleResolution {
   const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const rejected: string[] = [];
+  const fallbackFontKey: CaptionFontKey =
+    options.defaultFontKey && CAPTION_FONTS[options.defaultFontKey]
+      ? options.defaultFontKey
+      : DEFAULT_CAPTION_STYLE.font;
 
   const fontKey = matchFont(raw.font ?? raw.fontStyle ?? raw.fontFamily);
   if (raw.font !== undefined || raw.fontStyle !== undefined || raw.fontFamily !== undefined) {
@@ -154,7 +168,7 @@ export function sanitiseCaptionStyle(input?: unknown): CaptionStyleResolution {
 
   return {
     style: {
-      font: CAPTION_FONTS[fontKey ?? DEFAULT_CAPTION_STYLE.font],
+      font: CAPTION_FONTS[fontKey ?? fallbackFontKey],
       colour: CAPTION_COLOURS[colourKey ?? DEFAULT_CAPTION_STYLE.colour],
       size: CAPTION_SIZES[sizeKey ?? DEFAULT_CAPTION_STYLE.size],
     },
@@ -510,8 +524,21 @@ export async function burnCaptions(
     const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', path.resolve(inputPath)];
 
     // The .ass file is named relatively and ffmpeg runs with cwd = workDir, so
-    // no path ever has to be escaped into a filter argument.
-    args.push('-vf', `ass=${assName}`);
+    // no path ever has to be escaped into a filter argument. `fontsdir` is the
+    // directory of shipped Google faces: libass reads them from there, so a face
+    // resolves identically in the sandbox and in the runtime image, whether or
+    // not fontconfig has ever been told about them.
+    const fontsDir = captionFontsDir();
+    args.push('-vf', `ass=filename=${assName}:fontsdir='${fontsDir}'`);
+
+    // A face that is not on disk renders in whatever libass falls back to, which
+    // is a silently wrong caption. Say it in the log rather than discover it in
+    // a delivered frame.
+    if (!faceIsInstalled(style.font)) {
+      console.warn(
+        `[EditCaptions] ${style.font.family} is not installed in ${fontsDir} — libass will substitute a face`,
+      );
+    }
 
     args.push('-map', '0:v:0');
     if (facts.hasAudio) args.push('-map', '0:a:0');

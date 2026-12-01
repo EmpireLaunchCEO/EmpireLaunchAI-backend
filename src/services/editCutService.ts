@@ -13,6 +13,7 @@ import {
   DEFAULT_CAPTION_STYLE,
   type CaptionStepResult,
 } from './editCaptionsService.js';
+import { resolveDnaCaptionFont } from './captionFonts.js';
 import {
   speechCleanupService,
   AIR_BEFORE_SPEECH_SECONDS,
@@ -55,10 +56,18 @@ export interface EditCutRequest {
    * anything unrecognised falls back to the default.
    */
   captionStyle?: CaptionPicks | null;
+  /**
+   * The font name the client's brand DNA holds — a name the harvest actually
+   * READ, never a guess. It only chooses the DEFAULT face; the client's own pick
+   * always outranks it. A name we cannot burn in is substituted, and the
+   * substitution is written on the card in plain words.
+   */
+  dnaFontName?: string | null;
 }
 
 export interface CaptionPicks {
   font?: string;
+  fontFamily?: string;
   colour?: string;
   color?: string;
   size?: string;
@@ -78,6 +87,10 @@ export interface CaptionsOnRecord {
   words: number;
   /** Plain words for the client when nothing could be captioned. */
   note?: string;
+  /** The font name the client's DNA holds, when it chose the default face. */
+  dnaFont?: string;
+  /** Plain words for the card when the DNA name is not a face we can burn in. */
+  fontNote?: string;
 }
 
 export interface EditCutOutcome {
@@ -420,7 +433,28 @@ export async function runEditCut(
     // that ships, never from the upload. If nothing can be captioned the cut
     // still ships — uncaptioned, with the reason on the record, never a label
     // promising captions over a video with none.
-    const captionStep = await d.captions(cleaned.outputPath, request.captionStyle);
+    //
+    // The FONT default comes from the client's brand DNA when the DNA holds a
+    // name and the client has not picked a face themselves. The DNA name is
+    // resolved to a KEY from the caption allowlist; when it is not a face we can
+    // burn into a video the closest one is used and the card says so.
+    const dnaFont = resolveDnaCaptionFont(request.dnaFontName);
+    const clientPickedFont =
+      request.captionStyle && typeof request.captionStyle === 'object'
+        ? (request.captionStyle.font ?? request.captionStyle.fontFamily)
+        : undefined;
+    const captionPicks: CaptionPicks | null | undefined =
+      dnaFont && !clientPickedFont
+        ? { ...(request.captionStyle || {}), font: dnaFont.key }
+        : request.captionStyle;
+
+    if (dnaFont) {
+      console.log(
+        `[EditCut] Caption font default from DNA: "${dnaFont.requested}" → ${dnaFont.family}${dnaFont.exact ? ' (exact)' : ' (closest available)'}`,
+      );
+    }
+
+    const captionStep = await d.captions(cleaned.outputPath, captionPicks);
     const shippedPath = captionStep.applied ? captionStep.filePath : cleaned.outputPath;
     captionedPath = captionStep.applied && captionStep.filePath !== cleaned.outputPath
       ? captionStep.filePath
@@ -437,6 +471,12 @@ export async function runEditCut(
       sizeLabel: captionStep.style.size.label,
       cues: captionStep.cues.length,
       words: captionStep.wordCount,
+      // Only when the DNA actually chose the face that was drawn: a note about a
+      // substitution the client overrode would be noise, and a note when nothing
+      // was substituted would be a false alarm.
+      ...(dnaFont && !clientPickedFont
+        ? { dnaFont: dnaFont.requested, ...(dnaFont.exact ? {} : { fontNote: dnaFont.note }) }
+        : {}),
       ...(captionStep.applied ? {} : { note: captionStep.reason || 'Captions could not be added to this clip.' }),
     };
 

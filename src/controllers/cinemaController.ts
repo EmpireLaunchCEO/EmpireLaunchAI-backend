@@ -4,6 +4,8 @@ import multer from 'multer';
 import path from 'path';
 import { cinemaEngineService } from '../services/cinemaEngineService.js';
 import { editCutService } from '../services/editCutService.js';
+import { CAPTION_COLOURS, CAPTION_SIZES, DEFAULT_CAPTION_STYLE } from '../services/editCaptionsService.js';
+import { captionFontChoices } from '../services/captionFonts.js';
 import { VIDEO_MOODS, isValidMood } from '../services/voiceOptions.js';
 import { usageService, WEEKLY_SCENE_LIMIT, WEEKLY_FACELESS_LIMIT, WEEKLY_TWIN_LIMIT, MONTHLY_DESIGN_LIMIT } from '../services/usageService.js';
 import { isTwinUnavailableError, twinRefusalBody } from '../services/twinAccess.js';
@@ -58,7 +60,89 @@ function resolveUserId(req: Request): string {
   const uid = (req as any).userId;
   return typeof uid === 'string' ? uid.trim() : '';
 }
+
+/**
+ * The font name the client's brand DNA holds, if it holds one.
+ *
+ * Two sources, in order, and only names that were actually READ:
+ *   1. the client's stored Style DNA (`master_assets.styleDna.fonts`), which the
+ *      Studio wrote for THIS client, and
+ *   2. the per-user `style_dna` profile.
+ *
+ * The harvester's `guessFontStyles(category)` is deliberately NOT a source: it
+ * invents a headline/body face from a category, and a guess presented as the
+ * client's brand font is a lie on the card. A read name is still only a
+ * suggestion — the caption step substitutes it when it is not a face we can
+ * legally burn into a video, and says so.
+ *
+ * A DNA read that fails must never stop an edit: no name simply means the
+ * default face.
+ */
+async function readClientDnaFontName(userId: string): Promise<string | null> {
+  if (!userId) return null;
+
+  const firstFont = (profile: any): string | null => {
+    if (!profile || typeof profile !== 'object') return null;
+    const list = Array.isArray(profile.fonts) ? profile.fonts : [profile.fontFamily, profile.fontName];
+    for (const candidate of list) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim().slice(0, 60);
+    }
+    return null;
+  };
+
+  try {
+    const assets = await db
+      .select({ styleDna: schema.masterAssets.styleDna })
+      .from(schema.masterAssets)
+      .where(eq(schema.masterAssets.userId, userId))
+      .orderBy(schema.masterAssets.createdAt)
+      .limit(10);
+    for (const row of assets.reverse()) {
+      const name = firstFont(row.styleDna);
+      if (name) return name;
+    }
+  } catch (e: any) {
+    console.warn(`[Cinema] Could not read the client's Style DNA for a caption font: ${e?.message || e}`);
+  }
+
+  try {
+    const profiles = await db
+      .select({ profile: schema.styleDna.styleDnaProfile })
+      .from(schema.styleDna)
+      .where(eq(schema.styleDna.userId, userId))
+      .limit(5);
+    for (const row of profiles) {
+      const name = firstFont(row.profile);
+      if (name) return name;
+    }
+  } catch (e: any) {
+    console.warn(`[Cinema] Could not read the client's Style DNA profile for a caption font: ${e?.message || e}`);
+  }
+
+  return null;
+}
 export class CinemaController {
+
+  /**
+   * GET /api/cinema/caption-options
+   * The faces, colours and sizes a client may pick for their captions.
+   *
+   * This endpoint IS the allowlist: the picker renders what it returns and sends
+   * back a `key`, so the list can never drift from what the renderer accepts and
+   * a client never types a font name. `installed` says whether the face's file is
+   * on disk — a face that is not installed still renders (libass substitutes),
+   * but the picker should not offer it.
+   */
+  async captionOptions(_req: Request, res: Response): Promise<void> {
+    res.json({
+      fonts: captionFontChoices(),
+      colours: Object.values(CAPTION_COLOURS).map((c) => ({ key: c.key, label: c.label, hex: c.hex })),
+      sizes: Object.values(CAPTION_SIZES).map((s) => ({ key: s.key, label: s.label })),
+      defaultFont: DEFAULT_CAPTION_STYLE.font,
+      defaultColour: DEFAULT_CAPTION_STYLE.colour,
+      defaultSize: DEFAULT_CAPTION_STYLE.size,
+    });
+  }
 
   /**
    * POST /api/cinema/upload-photo
@@ -341,10 +425,17 @@ export class CinemaController {
       // The client's three caption choices — font style, colour, size. Presets
       // only: `editCaptionsService` maps each to a row of its allowlist, so an
       // unknown value falls back to the default instead of reaching ffmpeg.
+      //
+      // When the client picks no font, the font their brand DNA holds chooses
+      // the default. The DNA gives a DEFAULT, never an override: a font the
+      // client picked always wins, and a DNA name we cannot burn into a video is
+      // substituted with the reason written on the card.
+      const dnaFontName = await readClientDnaFontName(userId);
       const outcome = await editCutService.runEditCut({
         userId,
         videoPath,
         captionStyle: captionStyle ?? captionPicks ?? null,
+        dnaFontName,
       });
 
       if (outcome.status !== 'completed') {
@@ -385,7 +476,8 @@ export class CinemaController {
             ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter.`
             : 'Nothing to cut in this clip.',
           outcome.captions.applied
-            ? `Captions are on it in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.`
+            ? `Captions are on it in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.` +
+              (outcome.captions.fontNote ? ` ${outcome.captions.fontNote}` : '')
             : outcome.captions.note || '',
           'It is in your Edit box on Operations.',
         ]
