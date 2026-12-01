@@ -27,6 +27,7 @@ export interface CleanupResult {
   success: boolean;
   outputPath?: string;
   r2Key?: string;
+  r2Url?: string;
   editsApplied: number;
   cuts: EditDecision[];
   error?: string;
@@ -39,6 +40,42 @@ const FILLER_WORDS = new Set([
   'like', 'you know', 'i mean', 'sort of', 'kind of',
   'basically', 'literally', 'actually', 'so', 'right',
 ]);
+
+/**
+ * Words that are a filler in EVERY context — they carry no grammatical role, so
+ * they are cut without asking a model. The old code sent all of them to the
+ * classifier, which meant a dead classifier (no key, timeout, unparseable
+ * reply) silently left every "um" in the delivered video. The ambiguous ones
+ * ("like", "so", "right", …) still go to the classifier.
+ */
+const ALWAYS_FILLER_WORDS = new Set(['um', 'umm', 'uh', 'uhh', 'er', 'erm', 'ah', 'hmm', 'hm']);
+
+/**
+ * Owner, Nov 30: "any frozen space will be deleted up to half a second before
+ * they start talking again." This is that half second, as a setting — the air
+ * that SURVIVES a cut is the air immediately before the next speech starts.
+ */
+export const AIR_BEFORE_SPEECH_SECONDS = 0.5;
+
+/**
+ * A gap shorter than this is a breath between words, not frozen space — it is
+ * left alone. Anything longer is trimmed back to AIR_BEFORE_SPEECH_SECONDS.
+ */
+export const PAUSE_TRIM_THRESHOLD_SECONDS = 1.0;
+
+/**
+ * Owner, Nov 30: "if they see they want the edit tighter, or a breath taken once
+ * the video started it should be able to be cut further." A SECOND pass lowers
+ * the threshold into breath territory (0.6s–1.0s gaps) while the half second of
+ * air before speech stays untouched — so the second pass is strictly tighter
+ * than the first, never a different edit.
+ */
+export const FURTHER_PASS_PAUSE_THRESHOLD_SECONDS = 0.6;
+
+export interface CleanupOptions {
+  /** Gap length that counts as frozen space on this pass (default 1.0s). */
+  pauseThresholdSeconds?: number;
+}
 
 // ─── Speech Cleanup Service ─────────────────────────────────────────────────
 
@@ -61,11 +98,12 @@ export class SpeechCleanupService {
   /**
    * Full analysis: extract audio, transcribe, detect silences, build EDL.
    */
-  async analyzeVideo(videoPath: string): Promise<{
+  async analyzeVideo(videoPath: string, options: CleanupOptions = {}): Promise<{
     transcription: Awaited<ReturnType<typeof transcriptionService.transcribe>>;
     silences: SilenceRegion[];
     edits: EditDecision[];
   } | null> {
+    const pauseThreshold = options.pauseThresholdSeconds ?? PAUSE_TRIM_THRESHOLD_SECONDS;
     // 1. Extract audio
     const audioPath = await audioAnalyzer.extractAudio(videoPath);
     if (!audioPath) {
@@ -82,7 +120,7 @@ export class SpeechCleanupService {
     }
 
     // 3. Detect silences
-    const silences = await audioAnalyzer.detectSilences(audioPath, 1.5);
+    const silences = await audioAnalyzer.detectSilences(audioPath, pauseThreshold);
 
     // 4. Build Edit Decision List (needs audioPath for Pass D: noise detection)
     const edits = await this.buildEditDecisionList(transcription.words, silences, audioPath);
@@ -107,47 +145,48 @@ export class SpeechCleanupService {
   async buildEditDecisionList(words: WordTimestamp[], silences: SilenceRegion[], audioPath: string): Promise<EditDecision[]> {
     const edits: EditDecision[] = [];
 
-    // ── Pass A: Long pauses ──────────────────────────────────────────
+    // ── Pass A: Frozen space (dead air) ──────────────────────────────
+    // The air that SURVIVES a pause is its LAST half second — the air right
+    // before they start talking again. The old code kept the FIRST half second,
+    // which left a hole after the speaker stopped and still dropped them
+    // straight back into the next word with no breath in front of it.
     for (const silence of silences) {
-      if (silence.duration > 5) {
-        // Full cut — remove entire pause and slightly into boundary
-        edits.push({
-          type: 'cut',
-          cutStart: Math.max(0, silence.start - 0.1),
-          cutEnd: silence.end + 0.1,
-          reason: `Long pause (${silence.duration.toFixed(1)}s) — full cut`,
-        });
-      } else if (silence.duration > 2) {
-        // Trim: keep 0.5s, cut the rest
-        const trimStart = silence.start + 0.5;
-        edits.push({
-          type: 'cut',
-          cutStart: trimStart,
-          cutEnd: silence.end,
-          reason: `Pause trimmed ${(silence.duration - 0.5).toFixed(1)}s → 0.5s`,
-        });
-      }
+      const keep = Math.min(AIR_BEFORE_SPEECH_SECONDS, silence.duration);
+      const cutStart = Math.max(0, silence.start);
+      const cutEnd = silence.end - keep;
+      if (cutEnd - cutStart < 0.1) continue; // nothing worth cutting
+      edits.push({
+        type: 'cut',
+        cutStart,
+        cutEnd,
+        reason: `Dead air ${silence.duration.toFixed(1)}s → ${keep.toFixed(1)}s before speech`,
+      });
     }
 
     // ── Pass B: Filler words (context-aware via Gemini) ──────────────
     // Phase 1: Collect candidates with surrounding context
     const candidates: FillerCandidate[] = [];
+    const certainFillers: FillerCandidate[] = [];
 
     for (let i = 0; i < words.length; i++) {
       const word = words[i];
-      const lower = word.text.toLowerCase();
+      const lower = word.text.toLowerCase().replace(/[^a-z']/g, '');
 
       // Single-word filler candidates
       if (FILLER_WORDS.has(lower) && lower.length <= 6) {
         const ctxStart = Math.max(0, i - 5);
         const ctxEnd = Math.min(words.length, i + 6);
         const context = words.slice(ctxStart, ctxEnd).map(w => w.text).join(' ');
-        candidates.push({ wordIndex: i, endIndex: i, text: word.text, context });
+        const candidate = { wordIndex: i, endIndex: i, text: word.text, context };
+        // "um"/"uh"/"er"/"ah"/"hmm" carry no grammatical role in any sentence —
+        // cut them without a model call so a dead classifier cannot leave them in.
+        if (ALWAYS_FILLER_WORDS.has(lower)) certainFillers.push(candidate);
+        else candidates.push(candidate);
       }
 
       // Multi-word fillers: "you know", "i mean", "sort of", "kind of"
       if (i + 1 < words.length) {
-        const bigram = `${lower} ${words[i + 1].text.toLowerCase()}`;
+        const bigram = `${lower} ${words[i + 1].text.toLowerCase().replace(/[^a-z']/g, '')}`;
         if (FILLER_WORDS.has(bigram)) {
           const ctxStart = Math.max(0, i - 5);
           const ctxEnd = Math.min(words.length, i + 7);
@@ -158,7 +197,20 @@ export class SpeechCleanupService {
       }
     }
 
-    // Phase 2: Classify candidates via Gemini, add cuts only for FILLER-classified ones
+    // Phase 2: the unambiguous fillers, cut outright.
+    for (const c of certainFillers) {
+      const startWord = words[c.wordIndex];
+      const endWord = words[c.endIndex];
+      edits.push({
+        type: 'cut',
+        cutStart: Math.max(0, startWord.start - 0.05),
+        cutEnd: endWord.end + 0.05,
+        reason: `Filler: "${c.text}"`,
+      });
+    }
+
+    // Phase 3: Classify the ambiguous candidates via Gemini, add cuts only for
+    // FILLER-classified ones.
     if (candidates.length > 0) {
       const fillerIndices = await this.classifyFillerCandidates(candidates);
 
@@ -279,8 +331,59 @@ export class SpeechCleanupService {
       console.warn('[SpeechCleanup] Noise detection failed, skipping Pass D:', noiseErr.message);
     }
 
-    // Deduplicate overlapping cuts and sort by start time
-    return this.deduplicateEdits(edits);
+    // Deduplicate overlapping cuts and sort by start time, then make sure every
+    // cut leaves half a second of air in front of the next word spoken.
+    return this.leaveAirBeforeSpeech(this.deduplicateEdits(edits), words);
+  }
+
+  /**
+   * Snap every cut's END so exactly AIR_BEFORE_SPEECH_SECONDS of air survives in
+   * front of the next word that is actually heard (owner, Nov 30: "deleted up to
+   * half a second before they start talking again").
+   *
+   * Pulls the cut back when it lands on top of the next word, and pushes it
+   * forward into silence when it stops too early. A filler butted straight
+   * against the next word has no air to keep, so it is cut whole rather than
+   * left in.
+   */
+  private leaveAirBeforeSpeech(
+    cuts: EditDecision[],
+    words: WordTimestamp[],
+    air: number = AIR_BEFORE_SPEECH_SECONDS,
+  ): EditDecision[] {
+    if (words.length === 0 || cuts.length === 0) return cuts;
+
+    const snapped = cuts.map(cut => {
+      const next = words.find(w => w.start >= cut.cutEnd - 0.05);
+      if (!next) return cut; // nothing is spoken after this cut
+      const airStart = next.start - air;
+      if (airStart <= cut.cutStart + 0.1) return cut; // no room: cut whole
+      if (Math.abs(airStart - cut.cutEnd) < 0.05) return cut;
+      return {
+        ...cut,
+        cutEnd: airStart,
+        reason: `${cut.reason}; ${air.toFixed(1)}s of air kept before speech`,
+      };
+    });
+
+    // Two cuts with NOTHING SPOKEN between them are one hole, not two: keeping
+    // half a second in front of each would stack into a full second of frozen
+    // space — exactly the dead air the owner asked to be deleted. Merge them, so
+    // the half second is kept once, in front of the word that follows.
+    const merged: EditDecision[] = [];
+    for (const cut of snapped) {
+      const prev = merged[merged.length - 1];
+      if (prev && cut.cutStart > prev.cutEnd) {
+        const spokenBetween = words.some(w => w.start >= prev.cutEnd - 0.02 && w.start < cut.cutStart - 0.02);
+        if (!spokenBetween) {
+          prev.cutEnd = Math.max(prev.cutEnd, cut.cutEnd);
+          prev.reason = `${prev.reason}; ${cut.reason}`;
+          continue;
+        }
+      }
+      merged.push({ ...cut });
+    }
+    return merged;
   }
 
   /**
@@ -382,12 +485,12 @@ export class SpeechCleanupService {
   /**
    * Full pipeline: analyze a video, build EDL, apply cuts.
    */
-  async processVideo(videoPath: string, userId?: string): Promise<CleanupResult> {
+  async processVideo(videoPath: string, userId?: string, options: CleanupOptions = {}): Promise<CleanupResult> {
     const taskId = uuidv4().slice(0, 8);
     const outputPath = path.join(this.tempDir, `cleaned_${taskId}.mp4`);
 
     try {
-      const analysis = await this.analyzeVideo(videoPath);
+      const analysis = await this.analyzeVideo(videoPath, options);
       if (!analysis) {
         return { success: false, editsApplied: 0, cuts: [], error: 'Analysis failed — could not extract or transcribe audio' };
       }
@@ -404,15 +507,23 @@ export class SpeechCleanupService {
         return { success: false, editsApplied: 0, cuts: edits, error: 'Failed to apply edits via FFmpeg' };
       }
 
-      // Upload to R2 if userId provided
+      // Upload to R2 if userId provided. `uploadLocalFile` DELETES the file it is
+      // handed (it is written for throw-away uploads), so it is handed a COPY —
+      // otherwise the caller's own output vanishes the moment R2 is available.
       let r2Key: string | undefined;
+      let r2Url: string | undefined;
       if (userId && r2Storage.isAvailable) {
-        const r2Result = await r2Storage.uploadLocalFile(outputPath, userId, 'edits', 'video/mp4');
-        if (r2Result.r2Key) r2Key = r2Result.r2Key;
+        const uploadCopy = path.join(this.tempDir, `upload_${taskId}.mp4`);
+        fs.copyFileSync(outputPath, uploadCopy);
+        const r2Result = await r2Storage.uploadLocalFile(uploadCopy, userId, 'edits', 'video/mp4');
+        if (r2Result.r2Key) {
+          r2Key = r2Result.r2Key;
+          r2Url = r2Result.url;
+        }
       }
 
       console.log(`[SpeechCleanup] Process complete: ${edits.length} cuts applied`);
-      return { success: true, outputPath, r2Key, editsApplied: edits.length, cuts: edits };
+      return { success: true, outputPath, r2Key, r2Url, editsApplied: edits.length, cuts: edits };
     } catch (err: any) {
       console.error('[SpeechCleanup] Process failed:', err.message);
       return { success: false, editsApplied: 0, cuts: [], error: err.message };
