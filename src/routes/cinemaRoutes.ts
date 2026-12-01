@@ -24,6 +24,12 @@ router.post('/enhance-video', mobileAuth, (req, res) =>
   cinemaController.enhanceVideo(req, res)
 );
 
+// The caption faces, colours and sizes a client may pick from — the allowlist
+// itself, so the picker offers exactly what the renderer can draw.
+router.get('/caption-options', mobileAuth, (req, res) =>
+  cinemaController.captionOptions(req, res)
+);
+
 // Create Neural Twin video from photo + script
 router.post('/create-twin', mobileAuth, (req, res) =>
   cinemaController.createNeuralTwin(req, res)

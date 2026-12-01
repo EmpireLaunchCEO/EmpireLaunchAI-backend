@@ -5,7 +5,15 @@ FROM node:20-slim
 # Use CACHE_BREAKER to invalidate Docker layer cache on each commit
 LABEL cache_buster=${CACHE_BREAKER}
 
-RUN apt-get update && apt-get install -y ffmpeg libvips42 python3 build-essential fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ffmpeg libvips42 python3 build-essential fonts-dejavu-core fontconfig && rm -rf /var/lib/apt/lists/*
+
+# Caption faces. A small, named set of OFL Google Fonts, shipped in the repo with
+# their licences and installed here so libass can draw them. Copied BEFORE the
+# source so a font change does not bust the npm layer. The app also hands libass
+# this directory explicitly (`fontsdir`), so a face resolves even if the
+# fontconfig cache is cold.
+COPY public/assets/fonts/ /usr/share/fonts/truetype/empirelaunch/
+RUN fc-cache -f
 
 WORKDIR /app
 COPY package*.json ./
