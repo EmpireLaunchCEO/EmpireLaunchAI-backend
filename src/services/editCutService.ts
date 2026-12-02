@@ -79,7 +79,34 @@ export interface EditCutRequest {
    * substitution is written on the card in plain words.
    */
   dnaFontName?: string | null;
+  /**
+   * HOW MUCH AIR IS KEPT — the client's pick, read from her sentence ("keep my
+   * pauses" / "cut it tighter") or from the card. `keep` leaves gaps up to 1.5s
+   * alone, `default` trims anything longer than 1s, `tighter` anything longer
+   * than 0.6s. The half second of air before speech always survives. Absent
+   * means the pass's own default (a second pass is always tighter).
+   */
+  airKept?: AirKeptKey | null;
 }
+
+/**
+ * The three amounts of air a client can ask to keep. One table, so the words on
+ * the card and the threshold the cut actually uses can never disagree.
+ */
+export type AirKeptKey = 'keep' | 'default' | 'tighter';
+
+export const AIR_KEPT_PAUSE_THRESHOLDS: Record<AirKeptKey, number> = {
+  keep: 1.5,
+  default: PAUSE_TRIM_THRESHOLD_SECONDS,
+  tighter: FURTHER_PASS_PAUSE_THRESHOLD_SECONDS,
+};
+
+/** Plain words for the card, per pick. */
+export const AIR_KEPT_WORDS: Record<AirKeptKey, string> = {
+  keep: 'pauses up to 1.5s left alone',
+  default: 'gaps over 1s trimmed to half a second of air',
+  tighter: 'gaps over 0.6s trimmed to half a second of air',
+};
 
 export interface CaptionPicks {
   font?: string;
@@ -132,6 +159,8 @@ export interface EditCutOutcome {
   deliveredDurationSeconds: number;
   removedSeconds: number;
   cuts: EditDecision[];
+  /** The air the client asked to keep, when they asked for it. */
+  airKept?: AirKeptKey | null;
   /** Captions, burnt in after the cut. */
   captions: CaptionsOnRecord;
   error?: string;
@@ -187,6 +216,8 @@ export interface EditRecord {
   deliveredDurationSeconds: number;
   removedSeconds: number;
   pauseThresholdSeconds: number;
+  /** The air the client asked to keep, when they asked for it. */
+  airKept?: AirKeptKey | null;
   captions: CaptionsOnRecord;
 }
 
@@ -299,6 +330,7 @@ async function defaultRecordEdit(record: EditRecord): Promise<{ creationId: stri
         cutsApplied: record.cutsApplied,
         removedSeconds: record.removedSeconds,
         pauseThresholdSeconds: record.pauseThresholdSeconds,
+        ...(record.airKept ? { airKept: record.airKept } : {}),
         captions: record.captions,
       },
     })
@@ -326,6 +358,7 @@ async function defaultRecordEdit(record: EditRecord): Promise<{ creationId: stri
         originalDurationSeconds: record.originalDurationSeconds,
         deliveredDurationSeconds: record.deliveredDurationSeconds,
         pauseThresholdSeconds: record.pauseThresholdSeconds,
+        ...(record.airKept ? { airKept: record.airKept } : {}),
         // The label may say "Cuts, Captions" only when the captions are really
         // in the picture — this field is what the card reads.
         captions: record.captions,
@@ -633,7 +666,18 @@ export async function runEditCut(
     // STORED ORIGINAL, one threshold tighter, so passes never compound.
     const prior = await d.findPriorEdit(request.userId, inputSha256);
     const pass = prior ? prior.pass + 1 : 1;
-    const pauseThresholdSeconds = prior ? FURTHER_PASS_PAUSE_THRESHOLD_SECONDS : PAUSE_TRIM_THRESHOLD_SECONDS;
+    // HER PICK OUTRANKS THE PASS DEFAULT: if she asked to keep her pauses (or to
+    // cut tighter) that is the threshold, whether or not this is a second pass.
+    const airKept: AirKeptKey | null =
+      request.airKept && AIR_KEPT_PAUSE_THRESHOLDS[request.airKept] ? request.airKept : null;
+    const pauseThresholdSeconds = airKept
+      ? AIR_KEPT_PAUSE_THRESHOLDS[airKept]
+      : prior
+        ? FURTHER_PASS_PAUSE_THRESHOLD_SECONDS
+        : PAUSE_TRIM_THRESHOLD_SECONDS;
+    if (airKept) {
+      console.log(`[EditCut] Air kept: ${airKept} — ${AIR_KEPT_WORDS[airKept]} (${pauseThresholdSeconds}s threshold)`);
+    }
 
     let sourceLocal = inputLocal;
     let originalUrl = '';
@@ -810,6 +854,7 @@ export async function runEditCut(
       deliveredDurationSeconds,
       removedSeconds,
       pauseThresholdSeconds,
+      airKept,
       captions,
     });
 
@@ -831,6 +876,7 @@ export async function runEditCut(
       deliveredDurationSeconds,
       removedSeconds,
       cuts: cleaned.cuts,
+      airKept,
       captions,
     };
   } catch (err: any) {

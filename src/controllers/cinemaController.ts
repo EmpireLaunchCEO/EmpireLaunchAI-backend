@@ -4,6 +4,7 @@ import multer from 'multer';
 import path from 'path';
 import { cinemaEngineService } from '../services/cinemaEngineService.js';
 import { editCutService } from '../services/editCutService.js';
+import { editChatIntentService } from '../services/editChatIntentService.js';
 import { CAPTION_COLOURS, CAPTION_PLACEMENTS, CAPTION_SIZES, DEFAULT_CAPTION_STYLE } from '../services/editCaptionsService.js';
 import { captionFontChoices } from '../services/captionFonts.js';
 import { VIDEO_MOODS, isValidMood } from '../services/voiceOptions.js';
@@ -426,7 +427,12 @@ export class CinemaController {
    */
   async enhanceVideo(req: Request, res: Response): Promise<void> {
     try {
-      const { videoPath, captionStyle, captions: captionPicks, captionPlacement, captionsEnabled } = req.body;
+      // THE EDIT BOX'S WORDS TRAVEL WITH THE REQUEST (owner, Dec 1; plan rule 1:
+      // anything a client agrees to in chat must change the output). `idea` is
+      // her sentence; `cardPicked` is the list of card controls she actually
+      // touched, so an explicit pick can outrank the sentence and the card can
+      // say which one ran.
+      const { videoPath } = req.body;
       const userId = resolveUserId(req);
 
       if (!videoPath) {
@@ -448,14 +454,30 @@ export class CinemaController {
       // client picked always wins, and a DNA name we cannot burn into a video is
       // substituted with the reason written on the card.
       const dnaFontName = await readClientDnaFontName(userId);
-      const outcome = await editCutService.runEditCut({
-        userId,
-        videoPath,
-        captionStyle: captionStyle ?? captionPicks ?? null,
-        captionPlacement: typeof captionPlacement === 'string' ? captionPlacement : null,
-        captionsEnabled: captionsEnabled === undefined ? undefined : captionsEnabled !== false,
-        dnaFontName,
-      });
+
+      // One place turns her sentence + the card's picks into the exact request
+      // the cut runs: her words can only choose among the picks the card already
+      // offers, an explicit card pick outranks them, and anything this pipeline
+      // cannot do becomes ONE plain question instead of a silent default.
+      const plan = await editChatIntentService.planEditRequest({ userId, body: req.body, dnaFontName });
+
+      if (!plan.request) {
+        // NOTHING RUNS, SO NOTHING IS SPENT: a sentence we could not act on gets
+        // one answerable question in her chat, and the upload is untouched.
+        const question = plan.chat[0];
+        console.log(`[CinemaController] Edit not run for ${userId} — one question asked instead`);
+        res.status(422).json({
+          success: false,
+          status: 'needs_answer',
+          error: question?.content || 'Tell me what you would like changed.',
+          chat: plan.chat,
+          awaitingAnswer: true,
+          asset: { id: null, videoUrl: '', status: 'needs_answer', error: question?.content || '' },
+        });
+        return;
+      }
+
+      const outcome = await editCutService.runEditCut(plan.request);
 
       if (outcome.status !== 'completed') {
         // A FAILED EDIT IS A QUESTION, NOT A DEAD-END RED LINE (owner, Nov 9:
@@ -492,22 +514,32 @@ export class CinemaController {
             originalDurationSeconds: outcome.originalDurationSeconds,
             deliveredDurationSeconds: outcome.deliveredDurationSeconds,
             pass: outcome.pass,
+            airKept: outcome.airKept ?? null,
             captions: outcome.captions,
           },
         },
         edit: {
           approvalId: outcome.approvalId,
+          // What her sentence changed, machine-readable, for the card and the log.
+          sentence: plan.merged
+            ? { line: plan.merged.cardLine, won: plan.merged.won, overridden: plan.merged.overridden }
+            : null,
           downloadUrl: outcome.downloadUrl,
           originalUrl: outcome.originalUrl,
           cutsApplied: outcome.cutsApplied,
           removedSeconds: outcome.removedSeconds,
           pass: outcome.pass,
+          airKept: outcome.airKept ?? null,
           captions: outcome.captions,
         },
         message: [
           outcome.cutsApplied > 0
             ? `Cut ${outcome.cutsApplied} spot${outcome.cutsApplied === 1 ? '' : 's'} — ${outcome.removedSeconds.toFixed(1)}s tighter.`
             : 'Nothing to cut in this clip.',
+          // WHAT HER SENTENCE CHANGED, in her words — or plainly that it changed
+          // nothing. The card reads this sentence, so it can never claim a change
+          // the file does not carry.
+          plan.merged?.cardLine || '',
           outcome.captions.applied
             ? `Captions are on it ${placementWords(outcome.captions.placement)}, in ${outcome.captions.fontLabel.toLowerCase()} ${outcome.captions.colourLabel.toLowerCase()}, ${outcome.captions.sizeLabel.toLowerCase()}.` +
               (outcome.captions.placementNote ? ` ${outcome.captions.placementNote}` : '') +
