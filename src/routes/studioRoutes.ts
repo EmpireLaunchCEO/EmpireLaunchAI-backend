@@ -21,6 +21,7 @@ import { isSceneUnavailableError, sceneRefusalBody } from '../services/sceneAcce
 import { VIDEO_MOODS, isValidMood, parseVoiceChoice } from '../services/voiceOptions.js';
 import { validateOverlayPayload } from '../services/assemblyOverlays.js';
 import { loadLockedFacts, saveLockedFacts } from '../services/memoryService.js';
+import { restrictEditorReply } from '../services/editConsultantScope.js';
 import { usageService } from '../services/usageService.js';
 
 const router = Router();
@@ -175,6 +176,9 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
 
     // 2. Load durable locked facts (decisions from prior sessions) and route
     const lockedFacts = await loadLockedFacts(uid, brandId || null);
+    // WHICH CHAT IS ASKING (owner, Dec 2). The Edit box sends context:'editor';
+    // its consultant may only ask about picks the editor can actually render.
+    const chatContext = typeof (req.body as any)?.context === 'string' ? String((req.body as any).context) : undefined;
     const decision = await aiRouter.route({
       userId: uid,
       request,
@@ -183,7 +187,21 @@ router.post('/process', mobileAuth, async (req: Request, res: Response) => {
       conversationHistory,
       lockedFacts,
       actionHint,
+      context: chatContext,
     });
+
+    // A PER-SECTION QUESTION CAN NEVER REACH HER (owner, Dec 2). The prompt above
+    // tells the editor consultant the words sit in one place for the whole clip;
+    // this is the guarantee. Any sentence about a part of the clip is removed and
+    // replaced with the plain statement of what we will do instead — so a model
+    // that ignores its instructions still cannot make a promise we cannot keep.
+    if (chatContext === 'editor') {
+      const guarded = restrictEditorReply(decision.response || '');
+      if (guarded.rewritten) {
+        console.warn('[StudioRoute] editor consultant asked about a part of the clip — replaced with the whole-clip answer');
+        decision.response = guarded.text;
+      }
+    }
 
     console.log(`[StudioRoute] Routed: ${decision.classification} ${decision.needsRefinement ? '(needs refinement)' : ''}`);
 
