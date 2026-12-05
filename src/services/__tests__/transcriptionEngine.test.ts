@@ -22,6 +22,7 @@ import {
   parseJsonLoose,
   spreadWordsProportionally,
   measureAudioSpeech,
+  fitWordsToAudioDuration,
 } from '../transcriptionService.js';
 import { audioAnalyzer } from '../audioAnalyzer.js';
 
@@ -66,6 +67,82 @@ test('a transcript with no word times is spread, and says so with confidence 0',
   assert.equal(words.length, 7);
   assert.equal(words[0].start, 0);
   assert.ok(words.every(w => w.confidence === 0), 'fallback timings must not claim confidence');
+});
+
+// ─── The words must land inside the audio ─────────────────────────────────
+//
+// Both engines answered with times past the end of the file: the last word of
+// the 26.46s stand-in clip sat at 41.65s (+15.2s), and the 18.11s clip ran
+// +3.06s over. Those times drove real cuts and real captions, so they are
+// measured against the audio before the result is accepted.
+
+test('word times past the end of the audio are pulled back inside it', () => {
+  // The real shape of it: the last third of the sentence carried times the
+  // clip never reaches. Compressing the time base keeps every word.
+  const words = normaliseWords([
+    { word: 'okay', start: 0.38, end: 0.88 },
+    { word: 'sister', start: 27.09, end: 27.42 },
+    { word: 'days', start: 41.25, end: 41.65 },
+  ]);
+  const fit = fitWordsToAudioDuration(words, 26.46);
+  assert.equal(fit.words.length, 3, 'a stretched time base must not cost us words');
+  assert.equal(fit.timeBaseFitted, true, 'the fit must say it happened');
+  assert.ok(Math.abs(fit.overshootSeconds - 15.19) < 0.02, `overshoot was ${fit.overshootSeconds}s`);
+  assert.ok(fit.words[2].end <= 26.46, `last word still ends at ${fit.words[2].end}s past the audio`);
+  for (let i = 1; i < fit.words.length; i++) {
+    assert.ok(fit.words[i].start >= fit.words[i - 1].end, `word ${i} now overlaps the one before it`);
+  }
+});
+
+test('a word that begins after the audio ends is dropped, not left outside the clip', () => {
+  const words = normaliseWords([
+    { word: 'one', start: 0.5, end: 0.9 },
+    { word: 'two', start: 1.5, end: 1.9 },
+    { word: 'ghost', start: 12.0, end: 12.3 },
+  ]);
+  const fit = fitWordsToAudioDuration(words, 10);
+  assert.equal(fit.words.length, 2, 'a word that starts past the end was never spoken in this clip');
+  assert.equal(fit.droppedWords, 1);
+  assert.equal(fit.timeBaseFitted, false, 'one stray word is not a stretched time base');
+  assert.ok(fit.words.every(w => w.end <= 10));
+});
+
+test('an unmeasurable audio length moves no word', () => {
+  const words = normaliseWords([{ word: 'one', start: 0.5, end: 0.9 }]);
+  const fit = fitWordsToAudioDuration(words, null);
+  assert.equal(fit.words.length, 1);
+  assert.deepEqual([fit.words[0].start, fit.words[0].end], [0.5, 0.9]);
+});
+
+test('the service holds an engine answer to the length of the audio it read', async () => {
+  const clip = makeClip('tone.wav', 'tone'); // 2.0s of tone
+  try {
+    const service = new TranscriptionService({
+      runEngine: async () => ({
+        ok: true,
+        result: {
+          fullText: 'one two three',
+          words: normaliseWords([
+            { word: 'one', start: 0.1, end: 0.4 },
+            { word: 'two', start: 3.0, end: 3.4 },
+            { word: 'three', start: 9.0, end: 9.4 },
+          ]),
+        },
+      }),
+    });
+    const outcome = await service.transcribeDetailed(clip);
+    assert.ok(outcome.ok, `the answer should be accepted: ${outcome.ok ? '' : outcome.detail}`);
+    if (!outcome.ok) return;
+    const { words, duration } = outcome.result;
+    assert.equal(duration, 2, `the accepted result must carry the measured length, got ${duration}`);
+    assert.ok(words.length > 0, 'the words must survive');
+    assert.ok(
+      words[words.length - 1].end <= 2,
+      `no word may end past the audio: last ends at ${words[words.length - 1].end}s`,
+    );
+  } finally {
+    fs.rmSync(path.dirname(clip), { recursive: true, force: true });
+  }
 });
 
 // ─── The real clip, through the real graph ─────────────────────────────────
