@@ -177,7 +177,7 @@ export class TranscriptionService {
 
     for (const { engine, run } of this.engines()) {
       const first = await run(bytes, mime);
-      if (first.ok) return this.accept(engine, first.result, audioPath, 'first_attempt');
+      if (first.ok) return await this.accept(engine, first.result, audioPath, 'first_attempt');
 
       if (!isRetryableFailure(first)) {
         refusals.push(`${engine}: ${first.reason} — ${first.detail}`);
@@ -209,7 +209,7 @@ export class TranscriptionService {
       retried = true;
       const retryAudio = this.retryAudio(audioPath, bytes, mime);
       const second = await run(retryAudio.bytes, retryAudio.mime);
-      if (second.ok) return this.accept(engine, second.result, audioPath, 'retry');
+      if (second.ok) return await this.accept(engine, second.result, audioPath, 'retry');
 
       console.error(
         `[TranscriptionService] engine=${engine} retry failed (${second.reason}: ${second.detail})`,
@@ -254,17 +254,55 @@ export class TranscriptionService {
     }
   }
 
-  private accept(
+  /**
+   * The one gate every accepted answer goes through.
+   *
+   * An engine's word times are an opinion about the audio, and both engines we
+   * hold have given us times that run PAST the end of the file — +15.2s on the
+   * 26.46s stand-in clip and +3.06s on the 18.11s one. Nothing downstream could
+   * tell: the cutter cut air that was never there and the captions waited for a
+   * moment that never came. So the audio is MEASURED here and the words are made
+   * to fit inside it before the result is accepted.
+   */
+  private async accept(
     engine: TranscriptionEngine,
     result: TranscriptionResult,
     audioPath: string,
     how: 'first_attempt' | 'retry',
-  ): TranscriptionOutcome {
+  ): Promise<TranscriptionOutcome> {
+    const audioSeconds = await this.measureDuration(audioPath);
+    const fit = fitWordsToAudioDuration(result.words, audioSeconds);
+
     console.log(
-      `[TranscriptionService] engine=${engine} words=${result.words.length} ` +
-      `chars=${result.fullText.length} via=${how} file=${path.basename(audioPath)}`,
+      `[TranscriptionService] engine=${engine} words=${fit.words.length}/${result.words.length} ` +
+      `chars=${result.fullText.length} via=${how} file=${path.basename(audioPath)} ` +
+      `audio=${audioSeconds === null ? 'unmeasured' : `${audioSeconds.toFixed(2)}s`} ` +
+      `overshoot=${fit.overshootSeconds.toFixed(2)}s fitted=${fit.timeBaseFitted} dropped=${fit.droppedWords}`,
     );
-    return { ok: true, result: { ...result, engine } };
+    if (fit.overshootSeconds > 0) {
+      console.warn(
+        `[TranscriptionService] ${engine} word times ran ${fit.overshootSeconds.toFixed(2)}s past the ` +
+        `${audioSeconds?.toFixed(2)}s of audio — ` +
+        (fit.timeBaseFitted
+          ? `the whole time base was compressed onto the clip so no word is lost`
+          : `${fit.droppedWords} word(s) that begin past the end were dropped`),
+      );
+    }
+
+    return {
+      ok: true,
+      result: {
+        ...result,
+        words: fit.words,
+        duration: fit.audioSeconds ?? result.duration,
+        engine,
+      },
+    };
+  }
+
+  private async measureDuration(audioPath: string): Promise<number | null> {
+    if (this.deps.measureDuration) return this.deps.measureDuration(audioPath);
+    return measureAudioDuration(audioPath);
   }
 
   private async measureSpeech(audioPath: string): Promise<AudioSpeechMeasurement> {
@@ -570,6 +608,126 @@ export function spreadWordsProportionally(text: string, wordsPerSecond = 2.6): W
   }));
 }
 
+// ─── The words must fit inside the audio ────────────────────────────────────
+//
+// Both engines we hold have answered with times that run past the end of the
+// file: +15.2s on the 26.46s stand-in clip (last word "days." at 41.65s) and
+// +3.06s on the 18.11s real one. The times are an OPINION about the audio, so
+// they are measured against it before anybody acts on them. Nothing downstream
+// could catch this on its own — the cutter trimmed silence at moments the clip
+// never reaches and the captions waited for a word that never comes.
+
+/** How far past the end a time may sit before it counts as a miss. */
+export const TIMING_FIT_TOLERANCE_SECONDS = 0.05;
+/** A drift bigger than this is not a stretched time base, it is a different clip. */
+export const MAX_TIME_BASE_STRETCH = 3;
+
+export interface AudioTimingFit {
+  /** The words, every one of them inside the audio. */
+  words: WordTimestamp[];
+  /** The audio's measured length in seconds, or null when it could not be measured. */
+  audioSeconds: number | null;
+  /** How far past the end the engine's own times ran, in seconds. */
+  overshootSeconds: number;
+  /** Words thrown away because they began past the end even after the fit. */
+  droppedWords: number;
+  /** True when the whole time base was compressed to fit the clip. */
+  timeBaseFitted: boolean;
+}
+
+/**
+ * Make an engine's word times fit the audio it was given.
+ *
+ * A drift is usually the whole time base being stretched, not a few invented
+ * words at the end — on the stand-in clip 24 of 78 words sat past the end and
+ * they were the last third of the sentence she actually said. Deleting those
+ * would have thrown away real speech, so a broad drift is COMPRESSED onto the
+ * clip (every word kept, spacing kept, nothing past the end). A lone stray word
+ * at the end is not a stretched time base: it is dropped, because a word that
+ * begins after the audio ends was never spoken in this clip.
+ */
+export function fitWordsToAudioDuration(
+  words: WordTimestamp[],
+  audioSeconds: number | null | undefined,
+): AudioTimingFit {
+  const measured = typeof audioSeconds === 'number' && Number.isFinite(audioSeconds) && audioSeconds > 0
+    ? audioSeconds
+    : null;
+  if (measured === null || words.length === 0) {
+    return { words, audioSeconds: measured, overshootSeconds: 0, droppedWords: 0, timeBaseFitted: false };
+  }
+
+  const lastEnd = Math.max(...words.map(w => w.end));
+  const overshootSeconds = Math.max(0, lastEnd - measured);
+
+  let working = words;
+  let timeBaseFitted = false;
+  if (overshootSeconds > TIMING_FIT_TOLERANCE_SECONDS) {
+    const late = words.filter(w => w.start >= measured).length;
+    const scale = measured / lastEnd;
+    if (late >= 2 && scale >= 1 / MAX_TIME_BASE_STRETCH && scale <= 1) {
+      working = words.map(w => ({
+        ...w,
+        start: round3(w.start * scale),
+        end: round3(w.end * scale),
+      }));
+      timeBaseFitted = true;
+    }
+  }
+
+  const fitted: WordTimestamp[] = [];
+  for (const w of working) {
+    // A word that begins after the audio ends was never spoken in this clip.
+    if (w.start >= measured) continue;
+    const start = Math.min(w.start, measured);
+    const end = Math.min(w.end, measured);
+    if (end <= start) continue;
+    fitted.push({ ...w, start, end });
+  }
+
+  return {
+    words: fitted,
+    audioSeconds: measured,
+    overshootSeconds: round3(overshootSeconds),
+    droppedWords: words.length - fitted.length,
+    timeBaseFitted,
+  };
+}
+
+function round3(n: number): number {
+  return Number(n.toFixed(3));
+}
+
+/**
+ * How long the audio actually is, measured — never taken from the engine.
+ * ffprobe first; ffmpeg's own report as the fallback. Unmeasurable is `null`,
+ * and a null duration never moves a word: an unknown length is not evidence.
+ */
+export function measureAudioDuration(audioPath: string): number | null {
+  if (!fs.existsSync(audioPath)) return null;
+
+  const probe = spawnSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', audioPath],
+    { encoding: 'utf8', timeout: 30000 },
+  );
+  const probed = Number(`${probe.stdout || ''}`.trim());
+  if (probe.status === 0 && Number.isFinite(probed) && probed > 0) return round3(probed);
+
+  const decoded = spawnSync(
+    'ffmpeg',
+    ['-v', 'info', '-nostdin', '-i', audioPath, '-f', 'null', '-'],
+    { encoding: 'utf8', timeout: 60000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  const m = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(`${decoded.stderr || ''}`);
+  if (!m) {
+    console.error(`[TranscriptionService] could not measure the length of ${path.basename(audioPath)}`);
+    return null;
+  }
+  const seconds = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  return seconds > 0 ? round3(seconds) : null;
+}
+
 // ─── Is there actually speech in this file? ─────────────────────────────────
 //
 // A provider returning no words is not evidence that a clip is silent. The same
@@ -698,6 +856,8 @@ export function isRetryableFailure(failure: TranscriptionFailure): boolean {
 
 /** Injectable seams so the suite can prove the retry without a paid call. */
 export interface TranscriptionDeps {
+  /** The audio's own length, so the words can be held to it. */
+  measureDuration?(audioPath: string): number | null | Promise<number | null>;
   measureSpeech?(audioPath: string): AudioSpeechMeasurement | Promise<AudioSpeechMeasurement>;
   retryAudio?(audioPath: string): { bytes: Buffer; mime: string } | null;
   runEngine?(engine: TranscriptionEngine, bytes: Buffer, mime: string): Promise<TranscriptionOutcome>;
