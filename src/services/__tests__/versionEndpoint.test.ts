@@ -21,9 +21,12 @@ import express from 'express';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import versionRoutes from '../../routes/versionRoutes.js';
+import versionRoutes, { versionFallbackBody } from '../../routes/versionRoutes.js';
 import {
   COMMIT_SHA_ENV_VAR,
+  STRIPE_KEY_LAST4_CHARS,
+  STRIPE_KEY_PREFIX_CHARS,
+  STRIPE_SECRET_KEY_ENV_VAR,
   UNKNOWN_COMMIT,
   resolveCommitSha,
 } from '../versionInfo.js';
@@ -110,5 +113,132 @@ test('GET /health carries the same commit field as /version', async () => {
     assert.equal(resolveCommitSha(), sha);
     assert.equal(resolveCommitSha({}), 'unknown');
     assert.equal(resolveCommitSha({ [COMMIT_SHA_ENV_VAR]: '' }), 'unknown');
+  });
+});
+
+/** Set (or delete) the Stripe key for the duration of `fn`, then restore it. */
+async function withStripeKeyEnv<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const had = Object.prototype.hasOwnProperty.call(process.env, STRIPE_SECRET_KEY_ENV_VAR);
+  const previous = process.env[STRIPE_SECRET_KEY_ENV_VAR];
+
+  if (value === undefined) delete process.env[STRIPE_SECRET_KEY_ENV_VAR];
+  else process.env[STRIPE_SECRET_KEY_ENV_VAR] = value;
+
+  try {
+    return await fn();
+  } finally {
+    if (had) process.env[STRIPE_SECRET_KEY_ENV_VAR] = previous as string;
+    else delete process.env[STRIPE_SECRET_KEY_ENV_VAR];
+  }
+}
+
+/** A realistic-length stand-in: real Stripe keys are far longer than this. */
+const FULL_FAKE_KEY = `rk_live_${'abcdefghij0123456789'.repeat(4)}WXYZ`;
+
+/** The longest run of the key the payload is ever allowed to contain. */
+const MAX_CONTIGUOUS_KEY_CHARS = STRIPE_KEY_PREFIX_CHARS + STRIPE_KEY_LAST4_CHARS;
+
+/**
+ * The one rule that matters: no full key, and no contiguous slice long enough
+ * for the two hints to add back up to one, may appear anywhere in the payload —
+ * checked on the RAW response text, not on the parsed fields.
+ */
+function assertNoKeyMaterialLeaked(payload: string, key: string): void {
+  assert.ok(!payload.includes(key), 'the full Stripe key must never appear in /version');
+
+  const joined = `${key.slice(0, STRIPE_KEY_PREFIX_CHARS)}${key.slice(-STRIPE_KEY_LAST4_CHARS)}`;
+  assert.ok(
+    !payload.includes(joined),
+    'prefix + last4 must never be served as one contiguous run of key material',
+  );
+
+  for (let i = 0; i + MAX_CONTIGUOUS_KEY_CHARS + 1 <= key.length; i += 1) {
+    const window = key.slice(i, i + MAX_CONTIGUOUS_KEY_CHARS + 1);
+    assert.ok(
+      !payload.includes(window),
+      `payload carries ${MAX_CONTIGUOUS_KEY_CHARS + 1} contiguous characters of the key`,
+    );
+  }
+}
+
+test('GET /version reports WHICH Stripe key it holds — prefix, last 4, variable name — never the key', async () => {
+  await withStripeKeyEnv(FULL_FAKE_KEY, async () => {
+    const res = await withServer((baseUrl) => fetch(`${baseUrl}/version`));
+    const raw = await res.text();
+
+    assert.equal(res.status, 200);
+    const body = JSON.parse(raw) as {
+      stripeKeyConfigured?: boolean;
+      stripeKeyPrefix?: string | null;
+      stripeKeyLast4?: string | null;
+      stripeKeyVar?: string;
+    };
+
+    assert.equal(body.stripeKeyConfigured, true);
+    assert.equal(body.stripeKeyPrefix, FULL_FAKE_KEY.slice(0, 8));
+    assert.equal(body.stripeKeyPrefix, 'rk_live_');
+    assert.equal(body.stripeKeyLast4, FULL_FAKE_KEY.slice(-4));
+    assert.equal(body.stripeKeyLast4, 'WXYZ');
+    assert.equal(body.stripeKeyVar, STRIPE_SECRET_KEY_ENV_VAR);
+    assert.equal(body.stripeKeyVar, 'STRIPE_SECRET_KEY');
+
+    // Shape rules: never more than 8 leading, 4 trailing, and never the value.
+    assert.ok((body.stripeKeyPrefix as string).length <= 8);
+    assert.ok((body.stripeKeyLast4 as string).length <= 4);
+    assertNoKeyMaterialLeaked(raw, FULL_FAKE_KEY);
+  });
+});
+
+test('GET /version names the variable but serves no hints when the key is short', async () => {
+  const shortKey = 'sk_test_12345';
+
+  await withStripeKeyEnv(shortKey, async () => {
+    const res = await withServer((baseUrl) => fetch(`${baseUrl}/version`));
+    const raw = await res.text();
+    const body = JSON.parse(raw) as {
+      stripeKeyConfigured?: boolean;
+      stripeKeyPrefix?: string | null;
+      stripeKeyLast4?: string | null;
+      stripeKeyVar?: string;
+    };
+
+    assert.equal(body.stripeKeyConfigured, true);
+    assert.equal(body.stripeKeyPrefix, null, 'prefix + last4 must not reconstruct a short key');
+    assert.equal(body.stripeKeyLast4, null);
+    assert.equal(body.stripeKeyVar, 'STRIPE_SECRET_KEY');
+    assert.ok(!raw.includes(shortKey), 'a short key must not be served either');
+  });
+});
+
+test('GET /version reports the variable name and no key hints when no key is set', async () => {
+  await withStripeKeyEnv(undefined, async () => {
+    const res = await withServer((baseUrl) => fetch(`${baseUrl}/version`));
+    const body = (await res.json()) as {
+      stripeKeyConfigured?: boolean;
+      stripeKeyPrefix?: string | null;
+      stripeKeyLast4?: string | null;
+      stripeKeyVar?: string;
+    };
+
+    assert.equal(res.status, 200);
+    assert.equal(body.stripeKeyConfigured, false);
+    assert.equal(body.stripeKeyPrefix, null);
+    assert.equal(body.stripeKeyLast4, null);
+    assert.equal(body.stripeKeyVar, 'STRIPE_SECRET_KEY');
+  });
+});
+
+test('the /version error fallback carries the same Stripe fields and leaks nothing', async () => {
+  await withStripeKeyEnv(FULL_FAKE_KEY, async () => {
+    const fallback = versionFallbackBody();
+    const raw = JSON.stringify(fallback);
+
+    assert.deepEqual(
+      Object.keys(fallback).sort(),
+      ['commit', 'startedAt', 'stripeKeyConfigured', 'stripeKeyLast4', 'stripeKeyPrefix', 'stripeKeyVar', 'uptimeSeconds'],
+      'the fallback must carry the same shape as the happy path',
+    );
+    assert.equal(fallback.stripeKeyVar, 'STRIPE_SECRET_KEY');
+    assertNoKeyMaterialLeaked(raw, FULL_FAKE_KEY);
   });
 });
