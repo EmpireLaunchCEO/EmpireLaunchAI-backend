@@ -206,6 +206,18 @@ export interface StripeCheckoutSessionLike {
   created?: number | null;
 }
 
+export interface StripeInvoiceLike {
+  id: string;
+  status?: string | null;
+  paid?: boolean | null;
+  customer?: any;
+  customer_email?: string | null;
+  subscription?: any;
+  period_start?: number | null;
+  period_end?: number | null;
+  amount_paid?: number | null;
+}
+
 export interface StripeBillingApi {
   subscriptions: {
     list(params: Record<string, any>): Promise<{ data: StripeSubscriptionLike[]; has_more?: boolean }>;
@@ -225,6 +237,14 @@ export interface StripeBillingApi {
     retrieve(id: string, params?: Record<string, any>): Promise<any>;
     /** Optional: used to find a client's Stripe customer by email before any checkout is offered. */
     list?(params: Record<string, any>): Promise<{ data: any[]; has_more?: boolean }>;
+  };
+  /**
+   * Optional. Read ONLY by `findPaidInvoiceCoverage` — the second door the
+   * paid-access gate uses before it refuses a client. A key without invoice read
+   * access simply cannot use that door; it never fails the whole check.
+   */
+  invoices?: {
+    list(params: Record<string, any>): Promise<{ data: StripeInvoiceLike[]; has_more?: boolean }>;
   };
 }
 
@@ -761,6 +781,94 @@ export async function findLiveClientSubscription(
   return null;
 }
 
+// ──────────────────────── the invoice door (paid period) ────────────────────
+
+export interface PaidInvoiceCoverage {
+  invoiceId: string;
+  /** End of the period that invoice PAID for (ISO). Access is covered until here. */
+  periodEnd: string;
+  customerId: string | null;
+}
+
+/**
+ * Proof of payment for the CURRENT period, read from invoices.
+ *
+ * The paid-access gate (owner, Dec 5) must never refuse a client who has paid.
+ * Subscriptions are the first door, but a client can pay through a Payment Link
+ * and end up with a subscription we cannot attribute (a Stripe customer whose
+ * email differs from the account's, no `client_reference_id`). Their paid
+ * invoice is still proof: it covers a period, and if that period has not ended
+ * yet they are inside it.
+ *
+ * Deliberately narrow, so this can never hand access to a stranger:
+ *   • only the customer records whose own email matches the account's email
+ *     (normalised) — or the customer id we already hold for this account;
+ *   • only invoices Stripe reports as `paid` with money actually paid;
+ *   • only invoices whose paid period has NOT ended yet.
+ *
+ * Returns `null` when Stripe answered and nothing covers today. Throws
+ * `StripeBillingUnavailableError` when Stripe could not be asked at all — the
+ * caller must then say "unverified", never "not paid".
+ */
+export async function findPaidInvoiceCoverage(
+  identity: ClientIdentity,
+  options: { customerId?: string | null } = {},
+): Promise<PaidInvoiceCoverage | null> {
+  const api = getStripeApi();
+  if (!api.invoices) return null; // this key cannot read invoices; subscriptions decided it.
+
+  const emailKey = normalizeBillingEmail(identity.email || '');
+  const customerIds = new Set<string>();
+  const known = String(options.customerId || '').trim();
+  if (known) customerIds.add(known);
+
+  if (emailKey && api.customers?.list) {
+    let found: any[] = [];
+    try {
+      const res = await api.customers.list({ email: String(identity.email || '').trim(), limit: 10 });
+      found = Array.isArray(res?.data) ? res.data : [];
+    } catch (error: any) {
+      throw new StripeBillingUnavailableError(error?.message || 'Stripe customer lookup failed');
+    }
+    for (const customer of found) {
+      if (!customer?.id) continue;
+      const customerEmail = typeof customer.email === 'string' ? customer.email : '';
+      // Never attribute a stranger's invoice: the customer's own email must agree.
+      if (customerEmail && normalizeBillingEmail(customerEmail) !== emailKey) continue;
+      customerIds.add(String(customer.id));
+    }
+  }
+
+  if (!customerIds.size) return null;
+
+  const now = Date.now();
+  let best: PaidInvoiceCoverage | null = null;
+
+  for (const id of customerIds) {
+    let rows: StripeInvoiceLike[] = [];
+    try {
+      const res = await api.invoices.list({ customer: id, status: 'paid', limit: 100 });
+      rows = Array.isArray(res?.data) ? res.data : [];
+    } catch (error: any) {
+      throw new StripeBillingUnavailableError(error?.message || 'Stripe invoice lookup failed');
+    }
+    for (const invoice of rows) {
+      const paid = invoice.status === 'paid' || invoice.paid === true;
+      if (!paid) continue;
+      if (typeof invoice.amount_paid === 'number' && invoice.amount_paid <= 0) continue;
+      const periodEnd = readUnix(invoice.period_end);
+      if (periodEnd === null) continue;
+      if (periodEnd * 1000 <= now) continue; // that paid period is over
+      const iso = new Date(periodEnd * 1000).toISOString();
+      if (!best || iso > best.periodEnd) {
+        best = { invoiceId: invoice.id, periodEnd: iso, customerId: id };
+      }
+    }
+  }
+
+  return best;
+}
+
 // ───────────────────────────── client-facing view ───────────────────────────
 
 export interface ClientBillingSubscription {
@@ -1138,6 +1246,7 @@ export const stripeSubscriptions = {
   aggregateOwnerStats,
   matchClientSubscriptions,
   findLiveClientSubscription,
+  findPaidInvoiceCoverage,
   cancelClientSubscription,
   parseBrandSlot,
   clearBillingCache,

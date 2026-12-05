@@ -18,6 +18,16 @@ export const users = pgTable('users', {
   isReviewMode: boolean('is_review_mode').default(false).notNull(),
   mobileSessionToken: text('mobile_session_token'),
   mobileSessionExpiresAt: timestamp('mobile_session_expires_at'),
+  // PAID-ACCESS GATE (owner, Dec 5). Written by services/planAccess.ts at
+  // sign-in and on every Studio entry. 'unverified' is the default on purpose:
+  // an account nobody has checked yet has NOT been refused, and the gate must
+  // never lock a paying client out because Stripe was unreachable.
+  // 'active' | 'inactive' | 'unverified' | 'exempt'
+  planStatus: text('plan_status').default('unverified').notNull(),
+  planCheckedAt: timestamp('plan_checked_at'),
+  // WHY that status — the subscription that proved it, or the exact cause when
+  // it could not be proved. See migration 0019.
+  planDetail: text('plan_detail'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

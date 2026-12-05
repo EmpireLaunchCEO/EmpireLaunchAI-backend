@@ -21,7 +21,7 @@ versionRoutes.get('/version', (_req, res) => {
     res.json(getVersionInfo());
   } catch {
     // Belt and braces: the probe must never be the thing that takes the app down.
-    res.json({ commit: UNKNOWN_COMMIT, startedAt: new Date().toISOString(), uptimeSeconds: 0 });
+    res.json({ commit: UNKNOWN_COMMIT, startedAt: new Date().toISOString(), uptimeSeconds: 0, stripeKeyConfigured: false });
   }
 });
 
