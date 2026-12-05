@@ -753,6 +753,9 @@ export interface NarrationSanitizeResult {
   text: string;
   /** Fragments removed (for the audit trace). */
   removed: string[];
+  /** True when removing would have emptied the line, so her whole sentence was
+   *  kept instead (the pass tidies a line; it never deletes the only one). */
+  keptWholeLine?: boolean;
 }
 
 function protectedText(raw: unknown): string[] {
@@ -826,6 +829,22 @@ export function sanitizeComponentSpliceFromNarration(
   }
   if (!removed.length) return { text, removed };
   const joined = outChunks.join(' ').replace(/\s+/g, ' ').trim();
+  // A FRAGMENT IS NOT THE SENTENCE (owner, Dec 5 — repair before refusal).
+  // Her brief was her ad copy, so each scene's narration was one of her own
+  // sentences AND one of the relayed components: this pass deleted them whole,
+  // and a 15s video that had planned every scene it needed was then refused for
+  // having "nothing to say". The pass exists to un-glue a fragment from a
+  // sentence; when removing it takes the sentence's own backbone with it, there
+  // was no host sentence and her line stands, whole:
+  //   • nothing left, or a stump of one or two words ("Joint today."), or
+  //   • what is left has no finite verb while the original did
+  //     ("credits to get 1 thing done?") — the removed text was the subject.
+  // The defect-2 cases this pass exists for leave a complete clause
+  // ("…it clicks.", "…right in front of you.") and are still trimmed.
+  const wordsLeft = joined ? joined.split(/\s+/).filter(Boolean).length : 0;
+  const stump = wordsLeft < 3;
+  const lostBackbone = !hasFiniteVerb(joined) && hasFiniteVerb(text);
+  if (stump || lostBackbone) return { text, removed, keptWholeLine: true };
   return { text: joined, removed };
 }
 
@@ -834,6 +853,9 @@ export interface PlanSpliceSanitizeResult<S extends SceneLike> {
   /** 1-based scene numbers whose narration changed. */
   changedScenes: number[];
   removed: string[];
+  /** 1-based scene numbers whose only line the pass tried to delete and kept
+   *  whole instead — the repair, named for the trace. */
+  keptScenes?: number[];
 }
 
 /** Plan-level defect-2 pass — one sanitized narration per scene. Scenes with
@@ -845,15 +867,17 @@ export function sanitizePlanComponentSplices<S extends SceneLike>(
   if (!Array.isArray(script) || script.length === 0) return { script, changedScenes: [], removed: [] };
   const changedScenes: number[] = [];
   const removed: string[] = [];
+  const keptScenes: number[] = [];
   const next = script.map((scene, i) => {
     const res = sanitizeComponentSpliceFromNarration(scene.narration, opts);
+    if (res.keptWholeLine) keptScenes.push(scene.sceneNumber ?? i + 1);
     if (res.text === scene.narration) return scene;
     changedScenes.push(scene.sceneNumber ?? i + 1);
     removed.push(...res.removed);
     return { ...scene, narration: res.text };
   });
-  if (!changedScenes.length) return { script, changedScenes, removed };
-  return { script: next, changedScenes, removed };
+  if (!changedScenes.length) return { script, changedScenes, removed, keptScenes };
+  return { script: next, changedScenes, removed, keptScenes };
 }
 
 /** DEEP NAVY panel for on-screen bullets (owner typed "Yes" to "white text on
