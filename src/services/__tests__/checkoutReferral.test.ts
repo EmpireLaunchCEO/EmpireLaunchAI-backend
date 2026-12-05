@@ -1,8 +1,15 @@
 /**
  * Unit tests for the checkout clientName + referral attribution feature.
- * NO paid Stripe calls, NO real charges, NO real DB — the checkout-session
- * creators are stubbed (capturing arguments, never hitting Stripe) and the
- * verify persistence logic is exercised against an in-memory DB simulation.
+ * NO paid Stripe calls, NO real charges — the checkout-session creators are
+ * stubbed (capturing arguments, never hitting Stripe) and the verify persistence
+ * logic is exercised against an in-memory DB simulation.
+ *
+ * IDENTITY IS A REAL SESSION (owner, Nov 27 "fix authentication first"):
+ * the checkout tests below drive the REAL Express stack and the REAL `mobileAuth`
+ * middleware over a private libsql file created for this run, and authenticate
+ * with a token issued by `createSession` — the same sign-in path `loginUser`
+ * takes. An `x-user-id` header alone authenticates nobody, so it cannot stand in
+ * for a session in a test either.
  *
  * Verifies:
  *  (1) createPlatformCheckout / createExpansionCheckout pass clientName?/referral?
@@ -10,12 +17,30 @@
  *  (2) verifyPlatformPayment writes users.name + referrals row when
  *      clientName/referral are present, and dedupes repeated referrals.
  */
-import { test } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { stripeService } from '../stripeService.js';
-import { createPlatformCheckout, createExpansionCheckout } from '../../controllers/stripeController.js';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+// ── A private database for this run, set BEFORE the db module is imported ────
+const DB_FILE = path.join(os.tmpdir(), `checkout-referral-${crypto.randomUUID()}.db`);
+process.env.DATABASE_URL = `file:${DB_FILE}`;
+
+const express = (await import('express')).default;
+const { sql } = await import('drizzle-orm');
+const { db } = await import('../../db/index.js');
+const { stripeService } = await import('../stripeService.js');
+const { createSession } = await import('../authSessions.js');
+const stripeRoutes = (await import('../../routes/stripeRoutes.js')).default;
 
 const USER = '00000000-0000-0000-0000-000000000000';
+
+let server: http.Server;
+let baseUrl = '';
+let sessionToken = '';
 
 // ── in-memory "db" mirroring the controller's touched tables ──
 function freshDb() {
@@ -64,49 +89,113 @@ const originalCreateExpansion = stripeService.createExpansionCheckoutSession.bin
 
 const fakeSessions: Record<string, any> = {};
 
-function makeReq(body: any, headers: any = {}) {
-  return { body, headers, query: {} } as any;
+async function exec(statement: string) {
+  await (db as any).run(sql.raw(statement));
 }
-function makeRes() {
-  const state: any = { statusCode: 200, body: undefined };
-  return { status(c: number) { state.statusCode = c; return this; }, json(b: any) { state.body = b; return this; }, state } as any;
+
+/** POST JSON to the real stack. Identity rides in the Bearer token, never a header. */
+function post(pathName: string, body: unknown, token?: string): Promise<{ status: number; body: any }> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      `${baseUrl}${pathName}`,
+      { method: 'POST', headers },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => (raw += chunk));
+        res.on('end', () => {
+          let parsed: any = raw;
+          try { parsed = raw ? JSON.parse(raw) : null; } catch {}
+          resolve({ status: res.statusCode || 0, body: parsed });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.write(JSON.stringify(body));
+    req.end();
+  });
 }
+
+before(async () => {
+  // The tables this path touches, with every column the drizzle schema selects.
+  await exec(`CREATE TABLE users (
+    id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT, stripe_account_id TEXT,
+    paypal_merchant_id TEXT, terms_accepted_version INTEGER DEFAULT 0, business_slots INTEGER DEFAULT 1,
+    is_locked INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER, tier TEXT DEFAULT 'STANDARD_USER',
+    role TEXT NOT NULL DEFAULT 'client',
+    access_key TEXT, password_hash TEXT, is_review_mode INTEGER DEFAULT 0,
+    mobile_session_token TEXT, mobile_session_expires_at INTEGER,
+    plan_status TEXT NOT NULL DEFAULT 'unverified', plan_checked_at INTEGER, plan_detail TEXT)`);
+  await exec(`CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER, user_agent TEXT)`);
+
+  const now = Date.now();
+  await exec(`INSERT INTO users (id, email, created_at, updated_at, tier, plan_status)
+    VALUES ('${USER}', 'checkout-referral@example.com', ${now}, ${now}, 'STANDARD_USER', 'exempt')`);
+
+  // A real session for that account — the same token `POST /api/auth/login` issues.
+  sessionToken = (await createSession(USER, 'checkoutReferral.test')).token;
+
+  const app = express();
+  app.use(express.json());
+  // The real router: `mobileAuth` resolves identity from the session row.
+  app.use('/api/stripe', stripeRoutes);
+
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address() as any;
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => server?.close(() => resolve()));
+  try { fs.unlinkSync(DB_FILE); } catch {}
+});
 
 test('[stripeController] createPlatformCheckout passes clientName + referral to metadata', async () => {
   createdSessions.length = 0;
-  const req = makeReq({ returnUrl: 'https://app.empirelaunch.ai/dashboard', currency: 'usd', amountInCents: 5000, clientName: 'Jane Cooper', referral: 'Mike' }, { 'x-user-id': USER });
-  const res = makeRes();
-  await createPlatformCheckout(req, res);
+  const res = await post(
+    '/api/stripe/checkout/platform',
+    { returnUrl: 'https://app.empirelaunch.ai/dashboard', currency: 'usd', amountInCents: 5000, clientName: 'Jane Cooper', referral: 'Mike' },
+    sessionToken,
+  );
   assert.equal(createdSessions.length, 1);
   const s = createdSessions[0];
   assert.equal(s.kind, 'platform');
-  assert.equal(s.args[0], USER); // client_reference_id stays the app user id
+  // client_reference_id stays the app user id — the one the session authenticates as.
+  assert.equal(s.args[0], USER);
   assert.equal(s.args[4]?.clientName, 'Jane Cooper');
   assert.equal(s.args[4]?.referral, 'Mike');
-  assert.equal(res.state.statusCode, 200);
-  assert.ok(res.state.body.url.includes('cs_platform_mock'));
+  assert.equal(res.status, 200);
+  assert.ok(res.body.url.includes('cs_platform_mock'));
 });
 
 test('[stripeController] createExpansionCheckout passes clientName + referral to metadata', async () => {
   createdSessions.length = 0;
-  const req = makeReq({ returnUrl: 'https://app.empirelaunch.ai/dashboard', clientName: 'Jane Cooper', referral: 'Sara' }, { 'x-user-id': USER });
-  const res = makeRes();
-  await createExpansionCheckout(req, res);
+  const res = await post(
+    '/api/stripe/checkout/expansion',
+    { returnUrl: 'https://app.empirelaunch.ai/dashboard', clientName: 'Jane Cooper', referral: 'Sara' },
+    sessionToken,
+  );
   assert.equal(createdSessions.length, 1);
   const s = createdSessions[0];
   assert.equal(s.kind, 'expansion');
   assert.equal(s.args[0], USER);
   assert.equal(s.args[2]?.clientName, 'Jane Cooper');
   assert.equal(s.args[2]?.referral, 'Sara');
-  assert.equal(res.state.statusCode, 200);
+  assert.equal(res.status, 200);
 });
 
 test('[stripeController] optional fields omitted when absent (metadata stays lean)', async () => {
   createdSessions.length = 0;
-  const req = makeReq({ returnUrl: 'https://app.empirelaunch.ai/dashboard' }, { 'x-user-id': USER });
-  const res = makeRes();
-  await createPlatformCheckout(req, res);
-  await createExpansionCheckout(req, res);
+  const platform = await post('/api/stripe/checkout/platform', { returnUrl: 'https://app.empirelaunch.ai/dashboard' }, sessionToken);
+  const expansion = await post('/api/stripe/checkout/expansion', { returnUrl: 'https://app.empirelaunch.ai/dashboard' }, sessionToken);
+  assert.equal(platform.status, 200);
+  assert.equal(expansion.status, 200);
   assert.equal(createdSessions.length, 2);
   assert.equal(createdSessions[0].args[4]?.clientName, undefined);
   assert.equal(createdSessions[0].args[4]?.referral, undefined);
