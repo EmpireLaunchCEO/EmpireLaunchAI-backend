@@ -24,6 +24,11 @@ import {
   measureAudioSpeech,
 } from '../transcriptionService.js';
 import { audioAnalyzer } from '../audioAnalyzer.js';
+import {
+  wordErrorRate,
+  missingWords,
+  formatWordErrorRate,
+} from '../speechAccuracy.js';
 
 // /tmp is rebuilt without warning, so the real clip falls back to the one kept
 // in the shared workspace — a fixture that vanished is not a failing feature.
@@ -82,7 +87,18 @@ test('the real clip is transcribed by an engine we hold, with word-level timings
 
     const { words, fullText, engine } = outcome.result;
     assert.ok(engine, 'the run must name the engine that answered');
-    assert.ok(words.length >= 1, `expected real words, got ${words.length}`); // how many words this clip yields is the provider's answer, not our assertion // this clip's engine answer is short and that is the provider's business
+    // "words.length >= 1" is gone: it passed on a transcript that had lost most
+    // of the clip. The floor is MEASURED — speech runs about 3 words per second
+    // of audible sound, and the committed fixture clip measured 78 words over
+    // 23.88s of speech (3.27/s). A transcript that comes back under 1.5 words per
+    // audible second did not hear the clip, whatever its word count.
+    const measured = measureAudioSpeech(audio.path);
+    const perSpeechSecond = words.length / Math.max(measured.speechSeconds, 0.001);
+    assert.ok(
+      perSpeechSecond >= 1.5,
+      `expected at least 1.5 words per second of audible speech, got ${perSpeechSecond.toFixed(2)} ` +
+      `(${words.length} words over ${measured.speechSeconds.toFixed(2)}s of sound)`,
+    );
     assert.ok(fullText.trim().length > 0, 'a transcript with words must carry its text');
     // Only the long stand-in clip is known to say these; the shared proof clip
     // is a different recording, and a fixture that changed is not a failure.
@@ -98,6 +114,52 @@ test('the real clip is transcribed by an engine we hold, with word-level timings
     // The clip is 18.11s; the last word must land inside it, not past the end.
     assert.ok(words[words.length - 1].end <= 20, `last word ends at ${words[words.length - 1].end}s`);
     console.log(`[test] engine=${engine} words=${words.length} first="${words[0].text}" last="${words[words.length - 1].text}"`);
+  } finally {
+    audioAnalyzer.cleanup(audio.path);
+  }
+});
+
+// ─── The accuracy number, against a script we know word for word ────────────
+//
+// Every other transcription test here checks a shape. This one checks RECALL: the
+// committed fixture clip is a spoken read of a committed script, so the words
+// spoken are known exactly and the transcript can be scored instead of eyeballed.
+// Measured 2026-12-05 on gemini-2.5-flash: WER 8.6%, recall 92.6%. The floors sit
+// below that — a provider's ordinary run-to-run variation must not fail the suite,
+// but a transcript that lost the clip must.
+const FIXTURE_DIR = path.join(process.cwd(), 'temp', 'edit-speech-accuracy');
+const FIXTURE_CLIP = path.join(FIXTURE_DIR, 'clip.mp4');
+const FIXTURE_SCRIPT = path.join(FIXTURE_DIR, 'script.txt');
+const RECALL_FLOOR = 0.85;
+const WER_CEILING = 0.15;
+
+test('the fixture clip is transcribed at the measured recall floor', {
+  skip: !hasEngineKey && 'no engine key in this environment',
+}, async () => {
+  if (!fs.existsSync(FIXTURE_CLIP) || !fs.existsSync(FIXTURE_SCRIPT)) {
+    assert.fail(`the speech-accuracy fixture is missing: ${FIXTURE_CLIP} / ${FIXTURE_SCRIPT}`);
+  }
+  const script = fs.readFileSync(FIXTURE_SCRIPT, 'utf8');
+  const audio = await audioAnalyzer.extractAudioDetailed(FIXTURE_CLIP);
+  assert.ok(audio.ok, 'the fixture clip must have an audio track');
+  if (!audio.ok) return;
+
+  try {
+    const outcome = await new TranscriptionService().transcribeDetailed(audio.path);
+    assert.ok(outcome.ok, `no engine could read the fixture clip: ${outcome.ok ? '' : outcome.detail}`);
+    if (!outcome.ok) return;
+
+    const alignment = wordErrorRate(script, outcome.result.fullText);
+    console.log(`[test] ${formatWordErrorRate(alignment)}`);
+    assert.ok(
+      alignment.recall >= RECALL_FLOOR,
+      `the transcript must recover at least ${RECALL_FLOOR * 100}% of the spoken words: ${formatWordErrorRate(alignment)} ` +
+      `— lost: ${missingWords(alignment).join(' ')}`,
+    );
+    assert.ok(
+      alignment.wer <= WER_CEILING,
+      `the transcript must stay under ${WER_CEILING * 100}% WER: ${formatWordErrorRate(alignment)}`,
+    );
   } finally {
     audioAnalyzer.cleanup(audio.path);
   }
