@@ -5156,7 +5156,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // on-screen bullet panel is untouched (it lives in the overlay spec below).
     // Pure; zero LLM/DB/paid calls.
     const splicePass = narrationAuthoritative
-      ? { script: planned, changedScenes: [] as number[], removed: [] as string[] }
+      ? { script: planned, changedScenes: [] as number[], removed: [] as string[], keptScenes: [] as number[] }
       : sanitizePlanComponentSplices(planned, {
           phrases: [...inventory, ...f4SellingPoints],
           protect: [requested.dictatedOpening, requested.endFlash?.text],
@@ -5164,6 +5164,12 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     if (splicePass.changedScenes.length) {
       planned.splice(0, planned.length, ...splicePass.script);
       trace(`planner_fidelity_splice project=${projectId} scenes=[${splicePass.changedScenes.join(',')}] removed=[${splicePass.removed.join(' | ')}]`);
+    }
+    // THE REPAIR, NAMED (owner, Dec 5 — repair before refusal): a scene whose
+    // only line this pass would have deleted keeps her own sentence instead of
+    // going silent, so the copy-gap gate never refuses a plan that had the copy.
+    if ((splicePass.keptScenes ?? []).length) {
+      trace(`planner_fidelity_splice_kept project=${projectId} scenes=[${(splicePass.keptScenes ?? []).join(',')}] — her own sentence kept whole rather than emptying the scene`);
     }
     // RENDER #7 OVERLAYS + SCREENSHOT OVERRIDES (owner ADJUST #2 — OPT-IN metadata;
     // absent = pixel-exact current output). Normalized here so the persisted record
@@ -5355,7 +5361,12 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         plannerOutcome = {
           ...plannerOutcome,
           planned: false,
-          reason: 'planner-incomplete-plan',
+          // THE REAL CAUSE, NAMED (owner, Dec 5): the plan had every scene it
+          // needed — what it lost was the COPY. Recording this as a short plan
+          // made the client's message say "covered 3 of 3 scenes", which is not
+          // a sentence about anything.
+          reason: 'planner-copy-gaps',
+          copyGapScenes: new Set([...copyGaps.missingNarration, ...copyGaps.missingVisual]).size,
           detail: `${parts.join('; ')} — nothing was filled in to cover the gap`,
         };
         trace(`planner_copy_gaps project=${projectId} narration=[${copyGaps.missingNarration.join(',')}] visual=[${copyGaps.missingVisual.join(',')}] — refusing to invent copy for an unplanned scene`);

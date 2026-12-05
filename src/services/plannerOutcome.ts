@@ -46,6 +46,8 @@ export type PlannerBypassReason =
   | 'planner-returned-no-plan'
   /** A plan came back but covered fewer scenes than the video needs. */
   | 'planner-incomplete-plan'
+  /** Every scene came back, but some carry no line and no shot (owner, Dec 5). */
+  | 'planner-copy-gaps'
   /** The plan shows a person but never says who they are (owner, Nov 30). */
   | 'planner-cast-missing';
 
@@ -67,6 +69,9 @@ export interface PlannerOutcome {
   plannerScenes: number;
   /** Scenes filled from the deterministic template (should be 0 in a real plan). */
   templateScenes: number;
+  /** Scenes that came back with no line to speak and/or no shot to show
+   *  (`planner-copy-gaps` only — the plan's SHAPE was complete). */
+  copyGapScenes?: number;
   /** A QC replan returned nothing, so the usable first plan was kept. */
   replanDiscarded: boolean;
   at: string;
@@ -306,16 +311,43 @@ export function applyTemplateFill(
 }
 
 /**
+ * The scenes the plan genuinely did not write. This is the ONLY source of the
+ * "it covered X of Y scenes" sentence, and it can never say "3 of 3": the
+ * shortfall is a subtraction, not a sum (owner, Dec 5 — a run refused because
+ * two scenes had nothing to say was told the shot list "covered 3 of 3 scenes").
+ */
+export function plannerShortfall(outcome: PlannerOutcome): { covered: number; total: number; missing: number } {
+  const total = Math.max(0, Number(outcome.plannerScenes) || 0) + Math.max(0, Number(outcome.templateScenes) || 0);
+  const covered = Math.min(Math.max(0, Number(outcome.plannerScenes) || 0), total);
+  return { covered, total, missing: total - covered };
+}
+
+/**
  * The client-facing sentence. Plain language, the app's own voice, no internal
  * vocabulary ("planner", "model", "fallback", "template") and no false comfort.
  */
 export function plannerFailureNotice(outcome: PlannerOutcome): PlanningFailure {
+  const shortfall = plannerShortfall(outcome);
+  // An empty scene is NOT a short shot list. Each reason gets the sentence that
+  // describes what actually happened, and the "covered X of Y" line is emitted
+  // only when a scene really is missing from the plan.
+  const copyGaps = Math.min(
+    Math.max(0, Number(outcome.copyGapScenes) || 0),
+    shortfall.total || Math.max(0, Number(outcome.copyGapScenes) || 0),
+  );
+  const emptyScenesSentence = copyGaps > 0
+    ? `Every scene needs its own line and its own shot, and ${copyGaps} of the ${shortfall.total || copyGaps} came back empty — the rest would have been filled in with something generic instead of written for you. We stopped instead.`
+    : 'The shot list came back with a scene that has nothing to say, so the rest would have been filled in with something generic instead of written for you. We stopped instead.';
   const why = outcome.reason === 'planner-call-failed'
     ? 'The step that writes your shot list could not be reached.'
     : outcome.reason === 'planner-cast-missing'
       ? "The shot list never said who is in the video. Your brief needs the same person in every scene, and words alone cannot hold a face — a plan that does not name them would have put a different person in each scene. We stopped instead."
+      : outcome.reason === 'planner-copy-gaps'
+      ? emptyScenesSentence
       : outcome.reason === 'planner-incomplete-plan'
-      ? `The shot list came back short — it covered ${outcome.plannerScenes} of ${outcome.plannerScenes + outcome.templateScenes} scenes, so the rest would have been filled in with something generic instead of written for you. We stopped instead.`
+      ? (shortfall.missing > 0
+        ? `The shot list came back short — it covered ${shortfall.covered} of ${shortfall.total} scenes, so the rest would have been filled in with something generic instead of written for you. We stopped instead.`
+        : emptyScenesSentence)
       : "The step that writes your shot list answered, but it did not come back with a shot list we could use.";
   const message =
     `We didn't make this video. ${why} ` +
