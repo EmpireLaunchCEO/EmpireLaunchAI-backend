@@ -121,6 +121,10 @@ export interface MergedEditPicks {
   overridden: Array<{ field: EditField; cardValue: string; sentenceValue: string }>;
   /** What her sentence changed, in her words. Null when no sentence was sent. */
   cardLine: string | null;
+  /** True when she answered OUR OWN question with a yes — the run went ahead. */
+  agreed?: boolean;
+  /** What she asked for that this run leaves out, in her words (agreed runs only). */
+  notDone?: string[];
 }
 
 // ─── Words for the card ─────────────────────────────────────────────────────
@@ -165,6 +169,11 @@ function listWords(items: string[]): string {
  * Anything unrecognised still gets a question; the sentence is honest either way.
  */
 const CANNOT_DO_WORDS: Array<{ match: RegExp; words: string }> = [
+  {
+    // "but only after the first three seconds", "start at 0:12", "5s in".
+    match: /only after|after the first|first \d+ seconds|start(?:s|ing)? (?:at|from) \d|\b\d+\s*(?:seconds?|secs?|s)\s*(?:in|onwards|on)\b|partway|part-way|halfway|mid-?clip|sections?|parts? of the clip/i,
+    words: "I can't start the words partway in — they sit the same way for the whole clip.",
+  },
   {
     match: /music|soundtrack|song|audio track|background track|beat\b|sfx|sound effect/i,
     words: "I can't add music or a soundtrack — you pick that in the app you post from.",
@@ -220,6 +229,94 @@ export const NOT_UNDERSTOOD_OPTIONS = [
   'Put the words along the top',
   'No captions',
 ];
+
+// ─── Her answer to OUR OWN question ─────────────────────────────────────────
+
+/**
+ * THE CONSULTANT MUST NOT ASK THE SAME QUESTION TWICE (owner, Dec 2, reproduced
+ * live: sentence → "want me to run it like that?" → yes → Generate → the same
+ * question again, and the edit never ran).
+ *
+ * The client's turns travel to this file joined into one string, so the answer
+ * to our question sits at the END of her words: *"…only after the first three
+ * seconds Yes, run it like that"*. When that tail is one of the answers WE
+ * offered, the run proceeds with the picks her words did give — the question
+ * has been answered, and asking it again is a loop, not a question.
+ *
+ * Only the exact answers we offer count, longest first, and only as whole words
+ * at the end of what she said — a request that merely contains "yes" is not an
+ * answer to anything.
+ */
+export const AGREEMENT_ANSWERS = [
+  'yes, run it like that',
+  'yes run it like that',
+  'yes, please run it like that',
+  'run it like that',
+  'just run the default cut',
+  'yes, please',
+  'yes please',
+  'go ahead',
+  'please do',
+  'do it',
+  'sounds good',
+  'that works',
+  'yes',
+  'yeah',
+  'yep',
+  'yup',
+  'sure',
+  'okay',
+  'ok',
+];
+
+export interface AnswerSplit {
+  /** What she asked for, with the answer to our question taken off the end. */
+  request: string;
+  /** True when her words END with a yes to the question we asked. */
+  agreed: boolean;
+}
+
+export function splitAnswerToConsultant(text: string): AnswerSplit {
+  const original = String(text || '').trim();
+  if (!original) return { request: '', agreed: false };
+
+  const trimmedEnd = original.replace(/[\s.!…]+$/, '');
+  const lower = trimmedEnd.toLowerCase();
+
+  for (const phrase of AGREEMENT_ANSWERS) {
+    if (!lower.endsWith(phrase)) continue;
+    const cut = trimmedEnd.length - phrase.length;
+    // It must be a word of its own — "yes" inside "yesterday" is not an answer.
+    if (cut > 0 && /[a-z0-9]/i.test(trimmedEnd[cut - 1])) continue;
+    const request = trimmedEnd.slice(0, cut).replace(/[\s,;:.!–—-]+$/, '').trim();
+    return { request, agreed: true };
+  }
+
+  return { request: original, agreed: false };
+}
+
+/** The card's line for a run she said yes to: what ran, and what it left out. */
+export function agreedCardLine(
+  won: MergedEditPicks['won'],
+  overridden: MergedEditPicks['overridden'],
+  notDone: string[],
+): string {
+  const chosen = won.filter((w) => w.source === 'sentence');
+  const parts: string[] = ['You said yes, so I ran it.'];
+  parts.push(
+    chosen.length
+      ? `That means ${listWords(chosen.map((c) => describePick(c.field, c.value)))} — done.`
+      : 'It ran exactly as the card says.',
+  );
+  const cannot = notDone.length ? cannotDoWords(notDone) : [];
+  if (cannot.length) parts.push(listWords(cannot));
+  if (overridden.length) {
+    parts.push(
+      `You'd also picked ${listWords(overridden.map((o) => describePick(o.field, o.cardValue)))} on the card, so that is what I used.`,
+    );
+  }
+  return parts.join(' ');
+}
 
 // ─── Reading the model's answer ─────────────────────────────────────────────
 
@@ -665,9 +762,18 @@ export async function planEditRequest(input: EditPlanInput): Promise<EditPlan> {
   };
 
   let intent: EditIntent | null = null;
-  if (sentence) {
+  // HER YES TO OUR OWN QUESTION IS AN INSTRUCTION TO RUN, NOT A NEW REQUEST.
+  // The answer sits at the end of her words; what she asked for sits before it.
+  const answer = splitAnswerToConsultant(sentence);
+  if (answer.agreed && sentence) {
+    console.log(
+      `[EditIntent] she answered our question with a yes — running with what she agreed to`
+        + `${answer.request ? `: "${answer.request.slice(0, 80)}"` : ' (the card as it stands)'}`,
+    );
+  }
+  if (answer.request) {
     try {
-      intent = await readEditIntent(sentence, card, { ask: input.ask });
+      intent = await readEditIntent(answer.request, card, { ask: input.ask });
     } catch (err: any) {
       // We could not read the sentence at all. That is not a reason to refuse a
       // client's edit and it is not a reason to guess: the cut runs on the card's
@@ -681,7 +787,7 @@ export async function planEditRequest(input: EditPlanInput): Promise<EditPlan> {
         intent: null,
       };
     }
-    if (intent.question) {
+    if (intent.question && !answer.agreed) {
       // ONE plain question, nothing runs — a sentence we could not act on never
       // spends the upload.
       return {
@@ -700,6 +806,17 @@ export async function planEditRequest(input: EditPlanInput): Promise<EditPlan> {
   }
 
   const merged = mergeEditPicks(card, intent, !!sentence);
+  if (answer.agreed) {
+    // The question was asked and answered. Nothing is asked a second time: the
+    // run goes ahead on the picks she agreed to, and the card says what it left
+    // out instead of putting the same question back in her chat.
+    merged.agreed = true;
+    merged.notDone = intent?.unsupported ?? [];
+    merged.cardLine = agreedCardLine(merged.won, merged.overridden, merged.notDone);
+    console.log(
+      `[EditIntent] agreed run: ${JSON.stringify({ placement: merged.captionPlacement, colour: merged.captionStyle.colour, notDone: merged.notDone })}`,
+    );
+  }
   return { request: buildRequest(input, merged), chat: [], merged, intent };
 }
 
@@ -716,4 +833,10 @@ function buildRequest(input: EditPlanInput, merged: MergedEditPicks): EditCutReq
   };
 }
 
-export const editChatIntentService = { readEditIntent, mergeEditPicks, planEditRequest, describePick };
+export const editChatIntentService = {
+  readEditIntent,
+  mergeEditPicks,
+  planEditRequest,
+  describePick,
+  splitAnswerToConsultant,
+};
