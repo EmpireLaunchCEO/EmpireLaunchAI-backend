@@ -5,6 +5,7 @@ const { products, approvals, tasks } = schema;
 import { v4 as uuidv4 } from 'uuid';
 import { integrationService } from './integrationService.js';
 import { hunterGathererService } from './hunterGathererService.js';
+import { isEtsyConfigured, resolveEtsyCredentials } from '../config/etsy.js';
 import { eq } from 'drizzle-orm';
 
 export class ListingEngine {
@@ -95,8 +96,14 @@ export class ListingEngine {
     throw new Error(`Platform ${platform} not supported for direct publication yet.`);
   }
 
+  /**
+   * True only when the Etsy key pair is really saved (config/etsy.ts) and the
+   * keystring is not a placeholder. A bare keystring cannot call Etsy at all, so
+   * a half-configured environment takes the free hunter-gatherer path.
+   */
   private clientIdExists(): boolean {
-    return !!process.env.ETSY_CLIENT_ID && !process.env.ETSY_CLIENT_ID.includes('MOCK');
+    const { keystring } = resolveEtsyCredentials();
+    return isEtsyConfigured() && !keystring.includes('MOCK');
   }
 
   async publishApprovedListing(userId: string, approvalId: string) {

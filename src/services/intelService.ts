@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { etsyService } from './etsyService.js';
-import { ETSY_NOT_CONFIGURED_REASON } from './etsyCredentials.js';
+import { ETSY_NOT_CONFIGURED_REASON } from '../config/etsy.js';
 import { ETSY_DAILY_LIMIT, isEtsyDailyLimitReached } from './etsyRateLimits.js';
 
 /**

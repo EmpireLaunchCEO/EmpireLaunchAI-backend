@@ -30,7 +30,13 @@ import {
   parseGoogleSuggestions,
   suggestionIsAboutNiche,
 } from '../intelService.js';
-import { buildEtsyHeaders, isEtsyConfigured, resolveEtsyCredentials } from '../etsyCredentials.js';
+import {
+  buildEtsyHeaders,
+  etsyOAuthMissingReason,
+  isEtsyConfigured,
+  resolveEtsyCredentials,
+  resolveEtsyOAuth,
+} from '../../config/etsy.js';
 import {
   ETSY_DAILY_LIMIT,
   ETSY_MIN_INTERVAL_MS,
@@ -176,7 +182,7 @@ test('both Etsy names cleared: etsy is not_configured, both Etsy arrays empty, n
 });
 
 test('the Etsy header is `keystring:secret` — the exact shape Etsy measured 200 on', () => {
-  const names = ['ETSY_API_KEYSTRING', 'ETSY_CLIENT_ID', 'ETSY_CLIENT_SECRET', 'ETSY_API_SHARED_SECRET'];
+  const names = ['ETSY_API_KEYSTRING', 'ETSY_CLIENT_ID', 'ETSY_CLIENT_SECRET', 'ETSY_API_SHARED_SECRET', 'ETSY_REDIRECT_URI'];
   const saved: Record<string, string | undefined> = {};
   for (const n of names) saved[n] = process.env[n];
   try {
@@ -209,6 +215,26 @@ test('the Etsy header is `keystring:secret` — the exact shape Etsy measured 20
     delete process.env.ETSY_API_SHARED_SECRET;
     assert.equal(isEtsyConfigured(), false);
     assert.throws(() => buildEtsyHeaders(), /ETSY_API_KEYSTRING/);
+
+    // THE OAUTH HALF resolves from the same place, and a setting that is absent
+    // is named by the variable that has to be saved — never an empty
+    // `redirect_uri=` on the wire.
+    process.env.ETSY_API_KEYSTRING = 'keystring123';
+    process.env.ETSY_CLIENT_ID = 'secret456';
+    delete process.env.ETSY_REDIRECT_URI;
+    const missingRedirect = resolveEtsyOAuth();
+    assert.equal(missingRedirect.configured, false);
+    assert.deepEqual(missingRedirect.missing, ['ETSY_REDIRECT_URI']);
+    assert.match(etsyOAuthMissingReason(missingRedirect.missing), /ETSY_REDIRECT_URI/);
+
+    process.env.ETSY_REDIRECT_URI = 'https://www.empirelaunchai.com/api/auth/etsy/callback';
+    assert.deepEqual(resolveEtsyOAuth(), {
+      clientId: 'keystring123',
+      clientSecret: 'secret456',
+      redirectUri: 'https://www.empirelaunchai.com/api/auth/etsy/callback',
+      configured: true,
+      missing: [],
+    });
   } finally {
     for (const n of names) {
       if (saved[n] === undefined) delete process.env[n];

@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { dnaVaultService, DnaStrand } from './dnaVaultService.js';
 import { r2Storage } from './r2StorageService.js';
-import { ETSY_NOT_CONFIGURED_REASON, buildEtsyHeaders, isEtsyConfigured } from './etsyCredentials.js';
+import { ETSY_NOT_CONFIGURED_REASON, buildEtsyHeaders, isEtsyConfigured } from '../config/etsy.js';
 import {
   ETSY_DAILY_LIMIT,
   getEtsyDailyUsage,
@@ -74,7 +74,7 @@ const NICHE_CATEGORIES: Record<string, string> = {
 export class EtsyHarvesterService {
   private readonly baseUrl = 'https://openapi.etsy.com/v3';
 
-  /** True only when BOTH halves of the Etsy key are present (see etsyCredentials.ts). */
+  /** True only when BOTH halves of the Etsy key are present (see config/etsy.ts). */
   get isConfigured(): boolean {
     return isEtsyConfigured();
   }

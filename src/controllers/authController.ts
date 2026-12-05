@@ -12,6 +12,7 @@ import { tiktokService } from '../services/tiktokService.js';
 import { integrationService } from '../services/integrationService.js';
 import { universalGatewayService } from '../services/universalGatewayService.js';
 import { OWNER_CONFIG } from '../config/owner.js';
+import { ETSY_ENV, etsyOAuthMissingReason, resolveEtsyOAuth } from '../config/etsy.js';
 import { v4 as uuidv4 } from 'uuid';
 import { hashPassword, verifyPassword } from '../services/passwordHash.js';
 import { createSession, revokeSession, sessionTokenFromRequest } from '../services/authSessions.js';
@@ -216,13 +217,16 @@ export const getEtsyAuthUrl = async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    // Check if Etsy OAuth credentials are configured and working
-    const clientId = process.env.ETSY_CLIENT_ID;
-    const clientSecret = process.env.ETSY_CLIENT_SECRET;
-    if (!clientId || !clientSecret || clientId.length < 10) {
+    // Every Etsy setting is resolved in config/etsy.ts — never a raw env read
+    // here. When something is absent the answer NAMES the variable that is
+    // missing, so the client's screen can say which setting to save.
+    const oauth = resolveEtsyOAuth();
+    if (!oauth.configured) {
       return res.status(400).json({
         error: 'MISSING_KEYS',
-        key: 'ETSY_CLIENT_ID',
+        key: oauth.missing[0] ?? ETSY_ENV.clientId,
+        missing: oauth.missing,
+        message: etsyOAuthMissingReason(oauth.missing),
         platform: 'etsy'
       });
     }
@@ -244,18 +248,20 @@ export const getEtsyAuthUrl = async (req: Request, res: Response) => {
     });
 
     try {
+      // getAuthUrl throws EtsyNotConfiguredError, naming the variable, when a
+      // setting went missing between the check above and this call.
       const url = etsyService.getAuthUrl(state, codeChallenge);
-      if (!url || url.includes('client_id=&')) {
-        throw new Error('MISSING_KEYS');
-      }
       res.json({ url, state, sessionId });
     } catch (error: any) {
       // Clean up the session since we can't use it
       await db.delete(oauthSessions).where(eq(oauthSessions.id, sessionId)).catch(() => {});
-      if (error.message === 'MISSING_KEYS') {
+      if (error?.code === 'ETSY_NOT_CONFIGURED') {
+        const missing: string[] = Array.isArray(error.missing) ? error.missing : [];
         return res.status(400).json({
           error: 'MISSING_KEYS',
-          key: 'ETSY_CLIENT_ID',
+          key: missing[0] ?? ETSY_ENV.clientId,
+          missing,
+          message: etsyOAuthMissingReason(missing),
           platform: 'etsy'
         });
       }
@@ -292,7 +298,18 @@ export const etsyCallback = async (req: Request, res: Response) => {
 
     await integrationService.saveIntegration(userId, 'etsy', tokenData, shopId?.toString(), shopName);
     res.json({ status: 'success', handle: shopName });
-  } catch (error) {
+  } catch (error: any) {
+    // A setting that went missing is named, never folded into a generic failure.
+    if (error?.code === 'ETSY_NOT_CONFIGURED') {
+      const missing: string[] = Array.isArray(error.missing) ? error.missing : [];
+      return res.status(400).json({
+        error: 'MISSING_KEYS',
+        key: missing[0] ?? ETSY_ENV.clientId,
+        missing,
+        message: etsyOAuthMissingReason(missing),
+        platform: 'etsy'
+      });
+    }
     res.status(500).json({ error: 'Failed to integrate Etsy' });
   }
 };
