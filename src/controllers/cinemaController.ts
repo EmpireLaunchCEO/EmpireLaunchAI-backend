@@ -522,7 +522,15 @@ export class CinemaController {
           approvalId: outcome.approvalId,
           // What her sentence changed, machine-readable, for the card and the log.
           sentence: plan.merged
-            ? { line: plan.merged.cardLine, won: plan.merged.won, overridden: plan.merged.overridden }
+            ? {
+                line: plan.merged.cardLine,
+                won: plan.merged.won,
+                overridden: plan.merged.overridden,
+                // She answered our own question with a yes, so it ran instead of
+                // being asked again — and this is what the run left out.
+                agreed: !!plan.merged.agreed,
+                notDone: plan.merged.notDone || [],
+              }
             : null,
           downloadUrl: outcome.downloadUrl,
           originalUrl: outcome.originalUrl,
