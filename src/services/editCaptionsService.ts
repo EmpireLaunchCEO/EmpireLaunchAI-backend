@@ -724,7 +724,16 @@ export interface CaptionStepDeps {
 }
 
 export const defaultCaptionStepDeps: CaptionStepDeps = {
-  transcribe: (audioPath: string) => transcriptionService.transcribe(audioPath),
+  // The cause is named in the log, so a clip that ships without captions can be
+  // diagnosed from the run alone: measured, retried once, still nothing.
+  transcribe: async (audioPath: string) => {
+    const outcome = await transcriptionService.transcribeDetailed(audioPath);
+    if (!outcome.ok) {
+      console.error(`[EditCaptions] no words — ${outcome.reason}: ${outcome.detail}`);
+      return null;
+    }
+    return outcome.result;
+  },
   extractAudio: (videoPath: string) => audioAnalyzer.extractAudio(videoPath),
   burn: burnCaptions,
 };

@@ -1,5 +1,7 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -58,12 +60,42 @@ export type TranscriptionOutcome =
 //   3. whisper-1 — the model the key is documented against; kept so a key that
 //      gains access starts working again without a code change.
 //
+// (gemini-2.5-flash was tried on Vertex under our own service account too. Every
+// Gemini publisher model answers HTTP 404 "was not found or your project does
+// not have access to it" for that project, so that engine was removed rather
+// than shipped as a branch that can never answer.)
+//
 // Whatever answers, the contract is unchanged: word-level timings.
+//
+// And no engine's silence is believed on its own: an answer with no words is
+// measured against the audio before it is passed on as "no speech". See
+// `measureAudioSpeech`.
 
 export type TranscriptionEngine = 'gemini-2.5-flash' | 'gpt-4o-transcribe' | 'whisper-1';
 
 const GEMINI_MODEL: TranscriptionEngine = 'gemini-2.5-flash';
 const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+/**
+ * Same input, same answer, and never a truncated one.
+ *
+ * `response_mime_type: 'application/json'` is GONE on purpose. On this model it
+ * does not make the reply JSON — it makes the model answer
+ * `{"words": [], "language": "en"}` every single time (3/3 probes, 10 output
+ * tokens) over audio that plainly has speech in it, and that empty list was
+ * reported to the client as "we could not make out any words". Asked for JSON in
+ * plain text instead, the same request returns real words. The parser already
+ * survives a fenced or chatty reply.
+ *
+ * The seed is fixed, thinking is off (it changed the answer between runs), and
+ * the reply is never allowed to be cut short by the output cap.
+ */
+const GEMINI_GENERATION_CONFIG = {
+  temperature: 0,
+  seed: 7,
+  maxOutputTokens: 8192,
+  thinkingConfig: { thinkingBudget: 0 },
+} as const;
 const OPENAI_TRANSCRIPTIONS = 'https://api.openai.com/v1/audio/transcriptions';
 
 /**
@@ -98,10 +130,12 @@ const MIME_BY_EXT: Record<string, string> = {
 export class TranscriptionService {
   private readonly apiKey: string;
   private readonly googleKey: string;
+  private readonly deps: TranscriptionDeps;
 
-  constructor() {
+  constructor(deps: TranscriptionDeps = {}) {
     this.apiKey = process.env.OPENAI_API_KEY || '';
     this.googleKey = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '';
+    this.deps = deps;
   }
 
   get isConfigured(): boolean {
@@ -135,42 +169,114 @@ export class TranscriptionService {
     }
     const mime = MIME_BY_EXT[path.extname(audioPath).toLowerCase()] || 'audio/mp3';
 
-    const attempts: Array<{ engine: TranscriptionEngine; run: () => Promise<TranscriptionOutcome> }> = [];
-    if (this.googleKey) {
-      attempts.push({ engine: GEMINI_MODEL, run: () => this.viaGemini(bytes, mime) });
-    }
-    if (this.apiKey) {
-      attempts.push({ engine: 'gpt-4o-transcribe', run: () => this.viaOpenAi(bytes, mime, 'gpt-4o-transcribe') });
-      attempts.push({ engine: 'whisper-1', run: () => this.viaOpenAi(bytes, mime, 'whisper-1') });
-    }
-
     const refusals: string[] = [];
     let lastStatus: number | undefined;
+    /** Only measured when an engine comes back empty — never on a good answer. */
+    let measurement: AudioSpeechMeasurement | null = null;
+    let retried = false;
 
-    for (const attempt of attempts) {
-      const outcome = await attempt.run();
-      if (outcome.ok) {
-        console.log(
-          `[TranscriptionService] engine=${attempt.engine} words=${outcome.result.words.length} ` +
-          `chars=${outcome.result.fullText.length} file=${path.basename(audioPath)}`,
+    for (const { engine, run } of this.engines()) {
+      const first = await run(bytes, mime);
+      if (first.ok) return this.accept(engine, first.result, audioPath, 'first_attempt');
+
+      if (!isRetryableFailure(first)) {
+        refusals.push(`${engine}: ${first.reason} — ${first.detail}`);
+        if (first.status !== undefined) lastStatus = first.status;
+        continue;
+      }
+
+      // Measure the audio BEFORE believing any answer that says "nothing here".
+      // The same clip produced 5 words on Dec 2 and 0 on Dec 5, and the empty
+      // answer was passed straight to the client as a fact about her clip.
+      if (!measurement) {
+        measurement = await this.measureSpeech(audioPath);
+        console.log(`[TranscriptionService] measured the audio: ${measurement.verdict}`);
+      }
+
+      // A clip with nothing audible is a fact about the clip, not about the
+      // engine: asking again cannot change it.
+      if (first.reason === 'empty_transcript' && measurement.speechPresent === false) {
+        console.error(
+          `[TranscriptionService] engine=${engine} heard no words and the audio has none in it — ${measurement.verdict}`,
         );
-        return { ok: true, result: { ...outcome.result, engine: attempt.engine } };
+        return first;
       }
-      // A clip with no speech is a fact about the clip, not about the engine:
-      // asking the next engine cannot change it.
-      if (outcome.reason === 'empty_transcript') {
-        console.error(`[TranscriptionService] engine=${attempt.engine} heard no speech`);
-        return outcome;
-      }
-      refusals.push(`${attempt.engine}: ${outcome.detail}`);
-      if (outcome.status !== undefined) lastStatus = outcome.status;
+
+      console.warn(
+        `[TranscriptionService] engine=${engine} returned nothing usable (${first.reason}: ${first.detail}) ` +
+        `but the audio has speech (${measurement.verdict}) — retrying once with normalised 16kHz mono audio`,
+      );
+      retried = true;
+      const retryAudio = this.retryAudio(audioPath, bytes, mime);
+      const second = await run(retryAudio.bytes, retryAudio.mime);
+      if (second.ok) return this.accept(engine, second.result, audioPath, 'retry');
+
+      console.error(
+        `[TranscriptionService] engine=${engine} retry failed (${second.reason}: ${second.detail})`,
+      );
+      refusals.push(`${engine}: ${first.reason} — ${first.detail} | retry: ${second.reason} — ${second.detail}`);
+      if (second.status !== undefined) lastStatus = second.status;
     }
 
+    const speechNote = measurement && measurement.speechPresent !== false
+      ? ` The audio itself is audible (${measurement.verdict}), so this is the engines failing, not a silent clip.`
+      : '';
+    // Only a measured, retried, still-empty clip reaches the client as
+    // "we could not make out any words".
+    const reason: TranscriptionFailureReason = retried
+      ? 'empty_transcript'
+      : (lastStatus !== undefined ? 'provider_rejected' : 'unreachable');
     return this.fail(
-      lastStatus !== undefined ? 'provider_rejected' : 'unreachable',
-      `No transcription engine we hold could read the clip. ${refusals.join(' | ')}`,
+      reason,
+      `No transcription engine we hold returned words.${speechNote} ${refusals.join(' | ')}`,
       lastStatus,
     );
+  }
+
+  /** The engines we hold, in the order we ask them. */
+  private engines(): Array<{ engine: TranscriptionEngine; run: (bytes: Buffer, mime: string) => Promise<TranscriptionOutcome> }> {
+    const list: Array<{ engine: TranscriptionEngine; run: (bytes: Buffer, mime: string) => Promise<TranscriptionOutcome> }> = [];
+    if (this.googleKey) list.push({ engine: GEMINI_MODEL, run: (b, m) => this.runEngine(GEMINI_MODEL, b, m) });
+    if (this.apiKey) {
+      list.push({ engine: 'gpt-4o-transcribe', run: (b, m) => this.runEngine('gpt-4o-transcribe', b, m) });
+      list.push({ engine: 'whisper-1', run: (b, m) => this.runEngine('whisper-1', b, m) });
+    }
+    return list;
+  }
+
+  private runEngine(engine: TranscriptionEngine, bytes: Buffer, mime: string): Promise<TranscriptionOutcome> {
+    if (this.deps.runEngine) return this.deps.runEngine(engine, bytes, mime);
+    switch (engine) {
+      case GEMINI_MODEL: return this.viaGemini(bytes, mime);
+      case 'gpt-4o-transcribe': return this.viaOpenAi(bytes, mime, 'gpt-4o-transcribe');
+      case 'whisper-1': return this.viaOpenAi(bytes, mime, 'whisper-1');
+      default: return this.fail('unreachable', `No transport for engine ${engine}`);
+    }
+  }
+
+  private accept(
+    engine: TranscriptionEngine,
+    result: TranscriptionResult,
+    audioPath: string,
+    how: 'first_attempt' | 'retry',
+  ): TranscriptionOutcome {
+    console.log(
+      `[TranscriptionService] engine=${engine} words=${result.words.length} ` +
+      `chars=${result.fullText.length} via=${how} file=${path.basename(audioPath)}`,
+    );
+    return { ok: true, result: { ...result, engine } };
+  }
+
+  private async measureSpeech(audioPath: string): Promise<AudioSpeechMeasurement> {
+    if (this.deps.measureSpeech) return this.deps.measureSpeech(audioPath);
+    return measureAudioSpeech(audioPath);
+  }
+
+  /** The second ask goes out as plain 16kHz mono PCM, not whatever container
+   *  the extractor produced — one fewer variable between two runs. */
+  private retryAudio(audioPath: string, bytes: Buffer, mime: string): { bytes: Buffer; mime: string } {
+    if (this.deps.retryAudio) return this.deps.retryAudio(audioPath) || { bytes, mime };
+    return normaliseAudioForRetry(audioPath) || { bytes, mime };
   }
 
   // ─── Engine 1: Gemini on the Google AI Studio key ─────────────────────────
@@ -189,7 +295,7 @@ export class TranscriptionService {
               { text: WORD_TIMING_PROMPT },
             ],
           }],
-          generationConfig: { response_mime_type: 'application/json', temperature: 0 },
+          generationConfig: GEMINI_GENERATION_CONFIG,
         }),
         signal: AbortSignal.timeout(120000),
       });
@@ -206,21 +312,49 @@ export class TranscriptionService {
       );
     }
 
+    return this.interpretGeminiAnswer(bodyText, 'Gemini');
+  }
+
+  // ─── Reading a Gemini answer, whichever Google endpoint produced it ───────
+
+  /**
+   * A 200 is not the same thing as words. The model can answer with half a JSON
+   * object, with prose, or with an empty words array — and every one of those
+   * used to be reported as "no speech in this clip", which is how a run that
+   * really did hear her came back with no captions. Each unusable answer now
+   * names itself, and `finishReason` is logged so a truncated reply is visible.
+   */
+  private interpretGeminiAnswer(bodyText: string, label: string): TranscriptionOutcome {
     let payload: any;
     try {
       payload = JSON.parse(bodyText);
     } catch {
-      return this.fail('provider_rejected', `Gemini answered 200 with a body that is not JSON: ${bodyText.slice(0, 200)}`, 200);
+      return this.fail('provider_rejected', `${label} answered 200 with a body that is not JSON: ${bodyText.slice(0, 200)}`, 200);
     }
 
-    const text: string = (payload?.candidates?.[0]?.content?.parts || [])
+    const candidate = payload?.candidates?.[0];
+    const finishReason: string = typeof candidate?.finishReason === 'string' ? candidate.finishReason : 'unknown';
+    const text: string = (candidate?.content?.parts || [])
       .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
       .join('');
     if (!text.trim()) {
-      return this.fail('provider_rejected', `Gemini answered 200 with no text: ${bodyText.slice(0, 200)}`, 200);
+      return this.fail(
+        'provider_rejected',
+        `${label} answered 200 with no text (finishReason=${finishReason}): ${bodyText.slice(0, 200)}`,
+        200,
+      );
     }
 
     const parsed = parseJsonLoose(text);
+    if (!parsed || typeof parsed !== 'object') {
+      return this.fail(
+        'provider_rejected',
+        `${label} answered 200 but the reply is not word JSON ` +
+        `(finishReason=${finishReason}, ${text.length} chars): ${text.slice(0, 200)}`,
+        200,
+      );
+    }
+
     const rawWords: any[] = Array.isArray(parsed?.words) ? parsed.words : [];
     const words = normaliseWords(rawWords);
     const spoken: string = typeof parsed?.transcript === 'string'
@@ -239,7 +373,10 @@ export class TranscriptionService {
     }
 
     if (!spoken.trim()) {
-      return this.fail('empty_transcript', 'Gemini read the clip and found no speech in it');
+      return this.fail(
+        'empty_transcript',
+        `${label} read the clip and returned no words (finishReason=${finishReason})`,
+      );
     }
 
     // The model heard speech but gave no per-word times. Rather than lose the
@@ -431,6 +568,139 @@ export function spreadWordsProportionally(text: string, wordsPerSecond = 2.6): W
     end: Number(((i + 1) * per).toFixed(3)),
     confidence: 0,
   }));
+}
+
+// ─── Is there actually speech in this file? ─────────────────────────────────
+//
+// A provider returning no words is not evidence that a clip is silent. The same
+// 10s clip produced 5 words on Dec 2 and 0 on Dec 5, and the empty answer went
+// to the client as "we could not make out any words" — a claim nobody checked.
+// So before an empty answer is believed, the audio is MEASURED: ffmpeg reports
+// the loudest and average level, and how much of the file sits above the noise
+// floor. Only a clip with nothing audible is allowed to end the search.
+
+export interface AudioSpeechMeasurement {
+  durationSeconds: number;
+  meanVolumeDb: number | null;
+  maxVolumeDb: number | null;
+  /** Seconds of the file above the noise floor. */
+  speechSeconds: number;
+  silentSeconds: number;
+  /** true = audible, false = nothing audible, null = could not measure. */
+  speechPresent: boolean | null;
+  /** One line, for the log and for the record. */
+  verdict: string;
+}
+
+/** A file whose loudest moment is below this has nothing worth transcribing. */
+export const SPEECH_MAX_VOLUME_FLOOR_DB = -45;
+/** What counts as silence for the measurement (matches the cutter's floor). */
+export const SPEECH_SILENCE_FLOOR_DB = -40;
+/** Less sound than this is a click, not speech. */
+export const SPEECH_MIN_SPEECH_SECONDS = 0.4;
+
+/** Measure the audio with ffmpeg. Never throws: an unmeasurable file is `null`. */
+export function measureAudioSpeech(audioPath: string): AudioSpeechMeasurement {
+  const unknown = (verdict: string): AudioSpeechMeasurement => ({
+    durationSeconds: 0, meanVolumeDb: null, maxVolumeDb: null,
+    speechSeconds: 0, silentSeconds: 0, speechPresent: null, verdict,
+  });
+
+  if (!fs.existsSync(audioPath)) return unknown(`could not measure: ${path.basename(audioPath)} is not on disk`);
+
+  const run = spawnSync(
+    'ffmpeg',
+    ['-v', 'info', '-nostdin', '-i', audioPath,
+      '-af', `volumedetect,silencedetect=noise=${SPEECH_SILENCE_FLOOR_DB}dB:d=0.3`,
+      '-f', 'null', '-'],
+    { encoding: 'utf8', timeout: 60000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  const log = `${run.stderr || ''}`;
+  if (run.error || !/mean_volume/.test(log)) {
+    return unknown(`could not measure the audio (ffmpeg ${run.error ? `error: ${run.error.message}` : `exit ${run.status}`})`);
+  }
+
+  const mean = /mean_volume:\s*(-?[\d.]+|-inf)\s*dB/.exec(log);
+  const max = /max_volume:\s*(-?[\d.]+|-inf)\s*dB/.exec(log);
+  const toDb = (m: RegExpExecArray | null): number | null => {
+    if (!m) return null;
+    return m[1] === '-inf' ? -100 : Number(m[1]);
+  };
+
+  const durationMatch = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(log);
+  const starts = [...log.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map(m => Number(m[1]));
+  const ends = [...log.matchAll(/silence_end:\s*([\d.]+)/g)].map(m => Number(m[1]));
+  const durationSeconds = durationMatch
+    ? Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
+    : (ends.length ? ends[ends.length - 1] : 0);
+
+  let silentSeconds = 0;
+  for (let i = 0; i < starts.length; i++) {
+    const start = Math.max(0, starts[i]);
+    const end = i < ends.length ? ends[i] : durationSeconds;
+    if (end > start) silentSeconds += end - start;
+  }
+  const speechSeconds = Math.max(0, durationSeconds - silentSeconds);
+
+  const meanVolumeDb = toDb(mean);
+  const maxVolumeDb = toDb(max);
+  const speechPresent = maxVolumeDb === null
+    ? null
+    : maxVolumeDb > SPEECH_MAX_VOLUME_FLOOR_DB && speechSeconds >= SPEECH_MIN_SPEECH_SECONDS;
+
+  const verdict =
+    `${durationSeconds.toFixed(2)}s, mean ${meanVolumeDb === null ? '?' : meanVolumeDb.toFixed(1)} dB, ` +
+    `max ${maxVolumeDb === null ? '?' : maxVolumeDb.toFixed(1)} dB, ` +
+    `${speechSeconds.toFixed(2)}s of sound above ${SPEECH_SILENCE_FLOOR_DB} dB ` +
+    `(${silentSeconds.toFixed(2)}s of silence) → ${speechPresent === null ? 'unknown' : speechPresent ? 'speech present' : 'no speech'}`;
+
+  return { durationSeconds, meanVolumeDb, maxVolumeDb, speechSeconds, silentSeconds, speechPresent, verdict };
+}
+
+/**
+ * The second ask goes out as plain 16kHz mono PCM: one fewer variable between
+ * two runs of the same clip, and the format every engine reads without a guess
+ * about the container.
+ */
+export function normaliseAudioForRetry(audioPath: string): { bytes: Buffer; mime: string } | null {
+  const out = path.join(os.tmpdir(), `transcribe-retry-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
+  try {
+    const run = spawnSync(
+      'ffmpeg',
+      ['-v', 'error', '-nostdin', '-y', '-i', audioPath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', out],
+      { encoding: 'utf8', timeout: 60000 },
+    );
+    if (run.status !== 0 || !fs.existsSync(out)) {
+      console.error(`[TranscriptionService] could not normalise the audio for a retry: ${`${run.stderr || ''}`.slice(0, 200)}`);
+      return null;
+    }
+    const bytes = fs.readFileSync(out);
+    return bytes.length > 0 ? { bytes, mime: 'audio/wav' } : null;
+  } catch (err: any) {
+    console.error(`[TranscriptionService] could not normalise the audio for a retry: ${err?.message || err}`);
+    return null;
+  } finally {
+    try { fs.rmSync(out, { force: true }); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * A failure a second ask could fix. A rejected key or a missing file cannot be
+ * fixed by asking again; an answer that arrived empty or unusable can.
+ */
+export function isRetryableFailure(failure: TranscriptionFailure): boolean {
+  if (failure.reason === 'empty_transcript') return true;
+  if (failure.reason === 'unreachable') return true;
+  // It answered 200 and gave us nothing usable — the truncation/parse case.
+  if (failure.reason === 'provider_rejected' && failure.status === 200) return true;
+  return false;
+}
+
+/** Injectable seams so the suite can prove the retry without a paid call. */
+export interface TranscriptionDeps {
+  measureSpeech?(audioPath: string): AudioSpeechMeasurement | Promise<AudioSpeechMeasurement>;
+  retryAudio?(audioPath: string): { bytes: Buffer; mime: string } | null;
+  runEngine?(engine: TranscriptionEngine, bytes: Buffer, mime: string): Promise<TranscriptionOutcome>;
 }
 
 export const transcriptionService = new TranscriptionService();
