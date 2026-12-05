@@ -16,6 +16,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { hashPassword, verifyPassword } from '../services/passwordHash.js';
 import { createSession, revokeSession, sessionTokenFromRequest } from '../services/authSessions.js';
 import { attributeSignupReferral } from '../services/repTracking.js';
+import { resolvePlanAccess, recordPlanAccess, planAllowsAccess, paymentLinkUrl } from '../services/planAccess.js';
 
 /**
  * Mint a real session for a user and answer with it.
@@ -33,11 +34,40 @@ async function issueSession(
   req?: Request,
 ) {
   const { token, expiresAt } = await createSession(userId, req?.headers?.['user-agent'] as string | undefined);
+
+  // ── PAID-ACCESS GATE (owner, Dec 5) ──────────────────────────────────────
+  // Every door that signs somebody in resolves the plan here, from Stripe, and
+  // writes it on the user row (`plan_status` / `plan_checked_at` / `plan_detail`)
+  // so the sign-in leaves a fresh, timestamped record of what Stripe said.
+  //
+  // This NEVER fails the sign-in and never throws: a missing key or an outage
+  // resolves to `unverified`, which keeps the account exactly where it is. The
+  // answer travels back as `plan` so the frontend can route to the payment link
+  // instead of dropping a client into a Studio that will refuse them.
+  let plan: { allowed: boolean; status: string; reason: string; checkedAt: string; paymentLink: string | null } | null = null;
+  try {
+    const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (row) {
+      const record = await resolvePlanAccess(row, { fresh: true });
+      await recordPlanAccess(userId, record, { force: true });
+      plan = {
+        allowed: planAllowsAccess(record),
+        status: record.status,
+        reason: record.reason,
+        checkedAt: record.checkedAt,
+        paymentLink: planAllowsAccess(record) ? null : paymentLinkUrl(),
+      };
+    }
+  } catch (error: any) {
+    console.error('[auth] plan resolution failed (sign-in continues):', error?.message || error);
+  }
+
   return res.json({
     status: 'success',
     userId,
     token,
     expiresAt: expiresAt.toISOString(),
+    plan,
     ...extra,
   });
 }

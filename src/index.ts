@@ -27,6 +27,7 @@ import paypalRoutes from './routes/paypalRoutes.js';
 import pushRoutes from './routes/pushRoutes.js';
 import empireStudioRoutes from './routes/empireStudioRoutes.js';
 import studioRoutes from './routes/studioRoutes.js';
+import accessRoutes from './routes/accessRoutes.js';
 import libraryRoutes from './routes/libraryRoutes.js';
 import settingsRoutes from './routes/settingsRoutes.js';
 import vaultRoutes from './routes/vaultRoutes.js';
@@ -64,6 +65,7 @@ import { startAIWorker } from './services/queueService.js';
 import { webSocketService } from './services/websocketService.js';
 import { globalRateLimiter } from './middleware/rateLimiter.js';
 import { securityHeaders } from './middleware/securityHeaders.js';
+import { requireActivePlan } from './middleware/requireActivePlan.js';
 import { schedulerService } from './services/schedulerService.js';
 import { dnaVaultService } from './utils/dnaVaultService.js';
 
@@ -182,8 +184,14 @@ app.use('/protected', protectedButtonRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/paypal', paypalRoutes);
 app.use('/api/push', pushRoutes);
-app.use('/api/studio', studioRoutes);
-app.use('/api/studio', empireStudioRoutes);
+// ─── THE PAID-ACCESS GATE (owner, Dec 5: no payment, no Studio) ─────────────
+// Studio opens only for an account Stripe says has an active plan. The owner's
+// account and the two test clients are exempt (read from the user row, never a
+// header). A missing key or a Stripe outage resolves to 'unverified' and lets
+// the request through — the record on the user row says so. See
+// services/planAccess.ts and middleware/requireActivePlan.ts.
+app.use('/api/studio', requireActivePlan, studioRoutes);
+app.use('/api/studio', requireActivePlan, empireStudioRoutes);
 app.use('/api/library', libraryRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/vault', vaultRoutes);
@@ -208,6 +216,10 @@ app.use('/api/rep', repRoutes);
 // Real billing truth (GET /api/billing/me, POST /api/billing/cancel) — also
 // mounted before the catch-all '/api' router.
 app.use('/api/billing', billingRoutes);
+// What the Studio page asks on entry: is this account's plan active? Mounted
+// before the catch-all '/api' router. It is a courtesy to the UI — the gate
+// itself is `requireActivePlan` on /api/studio.
+app.use('/api/access', accessRoutes);
 // THE VOICE PICKER (owner, 23 Nov): the per-gender voice catalogue + a cached
 // ~4s sample of each voice in the chosen tone. Mounted BEFORE the catch-all
 // '/api' router, or its paths would be swallowed by the subscription router.

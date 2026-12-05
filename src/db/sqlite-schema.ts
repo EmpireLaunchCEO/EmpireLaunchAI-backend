@@ -20,6 +20,11 @@ export const users = sqliteTable('users', {
   isReviewMode: integer('is_review_mode', { mode: 'boolean' }).default(false).notNull(),
   mobileSessionToken: text('mobile_session_token'),
   mobileSessionExpiresAt: integer('mobile_session_expires_at', { mode: 'timestamp' }),
+  // Paid-access gate — mirror of the pg columns (migration 0019).
+  // 'active' | 'inactive' | 'unverified' | 'exempt'
+  planStatus: text('plan_status').default('unverified').notNull(),
+  planCheckedAt: integer('plan_checked_at', { mode: 'timestamp' }),
+  planDetail: text('plan_detail'),
 });
 
 /** Real sessions (mirror of the pg `auth_sessions` table). Raw token is never stored. */

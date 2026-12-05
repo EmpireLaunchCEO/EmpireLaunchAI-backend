@@ -29,6 +29,16 @@ export interface VersionInfo {
   startedAt: string;
   /** Whole seconds since this process started. */
   uptimeSeconds: number;
+  /**
+   * Whether THIS PROCESS can read a Stripe secret key — a boolean, never the key.
+   *
+   * The paid-access gate (services/planAccess.ts) resolves every client's plan
+   * against Stripe. With no key it records `unverified` and refuses nobody, so
+   * the product keeps working while the gate is silently off. That silence is
+   * exactly how "a secret the deployed server cannot read authenticates nobody"
+   * happens, so the fact is published here where `/version` already answers.
+   */
+  stripeKeyConfigured: boolean;
 }
 
 /**
@@ -77,9 +87,17 @@ export function getVersionInfo(
     uptimeSeconds = 0;
   }
 
+  let stripeKeyConfigured = false;
+  try {
+    stripeKeyConfigured = String(env?.['STRIPE_SECRET_KEY'] || '').trim().length > 0;
+  } catch {
+    stripeKeyConfigured = false;
+  }
+
   return {
     commit: resolveCommitSha(env),
     startedAt: PROCESS_STARTED_AT,
     uptimeSeconds,
+    stripeKeyConfigured,
   };
 }
