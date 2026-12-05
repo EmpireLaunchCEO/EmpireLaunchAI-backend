@@ -1,6 +1,13 @@
 import axios from 'axios';
 import dotenv from 'dotenv';
-import { buildEtsyHeaders, isEtsyConfigured, resolveEtsyCredentials } from './etsyCredentials.js';
+import {
+  buildEtsyHeaders,
+  EtsyNotConfiguredError,
+  etsyOAuthMissingReason,
+  isEtsyConfigured,
+  resolveEtsyCredentials,
+  resolveEtsyOAuth,
+} from '../config/etsy.js';
 import { runEtsyRequest } from './etsyRateLimits.js';
 
 dotenv.config();
@@ -32,14 +39,13 @@ export interface TokenResponse {
  * Handles official OAuth flow and production endpoints for listing management.
  */
 export class EtsyService {
-  private readonly redirectUri = process.env.ETSY_REDIRECT_URI || '';
   private readonly baseUrl = 'https://openapi.etsy.com/v3';
 
   /**
    * Read at call time, not at construction time: the credentials are operator
    * settings, and a value that appears after this module was first imported must
    * still be honoured (and a value that is absent must be reported as absent).
-   * Resolution order lives in etsyCredentials.ts — nowhere else.
+   * Resolution order lives in config/etsy.ts — nowhere else.
    */
   private get clientId(): string {
     return resolveEtsyCredentials().keystring;
@@ -47,6 +53,20 @@ export class EtsyService {
 
   private get clientSecret(): string {
     return resolveEtsyCredentials().sharedSecret;
+  }
+
+  /**
+   * The redirect URI Etsy sends the client back to, read at call time from the
+   * config module. A missing one throws an error that NAMES the variable, so the
+   * failure says which setting is absent instead of building a URL with an empty
+   * `redirect_uri=` in it.
+   */
+  private get redirectUri(): string {
+    const oauth = resolveEtsyOAuth();
+    if (!oauth.configured) {
+      throw new EtsyNotConfiguredError(etsyOAuthMissingReason(oauth.missing), oauth.missing);
+    }
+    return oauth.redirectUri;
   }
 
   /** True when BOTH halves of the Etsy key are present. A bare keystring cannot work. */
@@ -58,6 +78,13 @@ export class EtsyService {
    * Generates the official Etsy OAuth 2.0 URL
    */
   getAuthUrl(state: string, codeChallenge: string) {
+    // Both halves of the key AND the redirect URI come from config/etsy.ts: a
+    // missing one throws here, naming the variable, instead of returning a URL
+    // with `client_id=&` in it.
+    const oauth = resolveEtsyOAuth();
+    if (!oauth.configured) {
+      throw new EtsyNotConfiguredError(etsyOAuthMissingReason(oauth.missing), oauth.missing);
+    }
     const scopes = [
       'listings_r',
       'listings_w',
@@ -75,6 +102,10 @@ export class EtsyService {
    * Exchanges OAuth authorization code for access + refresh tokens.
    */
   async getAccessToken(code: string, codeVerifier: string): Promise<TokenResponse> {
+    const oauth = resolveEtsyOAuth();
+    if (!oauth.configured) {
+      throw new EtsyNotConfiguredError(etsyOAuthMissingReason(oauth.missing), oauth.missing);
+    }
     const response = await runEtsyRequest(() =>
       axios.post('https://api.etsy.com/v3/public/oauth/token', {
         grant_type: 'authorization_code',

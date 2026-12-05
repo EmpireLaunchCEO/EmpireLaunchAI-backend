@@ -5,7 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import crypto from 'crypto';
 import { integrationService } from './integrationService.js';
 import { vaultService } from './vaultService.js';
-import { buildEtsyHeaders } from './etsyCredentials.js';
+import { buildEtsyHeaders, resolveEtsyOAuth } from '../config/etsy.js';
 import { runEtsyRequest } from './etsyRateLimits.js';
 
 /**
@@ -315,9 +315,10 @@ class UniversalGatewayService {
         tokenUrl: 'https://api.etsy.com/v3/public/oauth/token',
         scopes: ['listings_r', 'listings_w', 'listings_d', 'shops_r', 'shops_w', 'transactions_r', 'transactions_w'],
         usePKCE: true,
-        clientId: () => process.env.ETSY_CLIENT_ID || '',
-        clientSecret: () => process.env.ETSY_CLIENT_SECRET || '',
-        redirectUri: () => process.env.ETSY_REDIRECT_URI || '',
+        // Every Etsy setting comes from config/etsy.ts — never a raw env read.
+        clientId: () => resolveEtsyOAuth().clientId,
+        clientSecret: () => resolveEtsyOAuth().clientSecret,
+        redirectUri: () => resolveEtsyOAuth().redirectUri,
         extraAuthParams: { response_type: 'code' },
         extraTokenParams: { grant_type: 'authorization_code' },
         tokenHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -657,7 +658,7 @@ class UniversalGatewayService {
         accountHandle = profileRes.data.team_name || profileRes.data.name;
         accountId = profileRes.data.id;
       } else if (config.platform === 'etsy') {
-        // ONE header builder and ONE limiter for every Etsy request (etsyCredentials.ts,
+        // ONE header builder and ONE limiter for every Etsy request (config/etsy.ts,
         // etsyRateLimits.ts). Etsy v3 rejects a bare keystring with 403.
         const profileRes = await runEtsyRequest(() =>
           axios.get('https://api.etsy.com/v3/application/shops', {

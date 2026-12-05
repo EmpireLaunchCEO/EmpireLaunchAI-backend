@@ -190,10 +190,13 @@ export function planVeoClipDurationsTotal(sceneCount: number): number {
  * product constant (10s of motion after the plan could only host that much) at
  * twice the cost of the 6s she asked for.
  *
- * Between the anchors the budget is LINEAR and ROUNDED DOWN, so the pipeline never
- * buys more motion than the table allows: 20s → 9s (→ the 8s take plan),
- * 25s → 12s (→ 8 + 4). Outside the anchors it clamps: nothing buys less than the
- * 4s floor and nothing buys more than 16s.
+ * The product offers EXACTLY these three lengths (FACELESS_DURATIONS in
+ * voiceOptions.ts is [10, 15, 30] and costPreflight's FACELESS_LEGAL_LENGTHS
+ * agrees), so the table is read as three anchors and nothing in between is ever
+ * requested. A length that is not one of them — a caller passing a number the
+ * product cannot produce — takes the anchor AT OR BELOW it, which can never buy
+ * more motion than the table allows: 20s → 6s, 25s → 6s. Outside the anchors it
+ * clamps: nothing buys less than the 4s floor and nothing more than 16s.
  */
 export const VEO_FACELESS_MOTION_BUDGET_TABLE: ReadonlyArray<readonly [number, number]> = [
   [10, 4],
@@ -205,9 +208,9 @@ export const VEO_FACELESS_MOTION_TARGET_SECONDS = 16;
 export const VEO_FACELESS_MOTION_CALLS = 2;
 /**
  * THE DURATION TABLE AS A FUNCTION: the Veo budget for a video of
- * `videoSeconds`, linear between the anchors and rounded DOWN to a whole second.
- * Pure + deterministic. The caller then rounds that budget down again to the
- * largest legal take plan (4|6|8s takes, at most two calls) it can actually host.
+ * `videoSeconds` — the anchor at or below that length. Pure + deterministic.
+ * The caller then rounds that budget down again to the largest legal take plan
+ * (4|6|8s takes, at most two calls) it can actually host.
  *
  * The length is read on WHOLE seconds (the table's own unit): a 30s request whose
  * plan lands at 29.8s of delivered picture is a 30-second video and must still buy
@@ -219,13 +222,14 @@ export function veoFacelessMotionBudgetSeconds(videoSeconds: number): number {
   const last = table[table.length - 1];
   const d = Number.isFinite(Number(videoSeconds)) ? Math.round(Number(videoSeconds)) : last[0];
   if (d <= first[0]) return first[1];
-  if (d >= last[0]) return last[1];
-  for (let i = 0; i < table.length - 1; i++) {
-    const [x0, y0] = table[i];
-    const [x1, y1] = table[i + 1];
-    if (d <= x1) return Math.floor(y0 + ((d - x0) * (y1 - y0)) / (x1 - x0));
+  // No interpolation: the product only offers the anchors, so a length between
+  // them is a caller error, and the anchor at or below it is the safe answer —
+  // it never buys more motion than the table allows.
+  let budget = first[1];
+  for (const [anchor, seconds] of table) {
+    if (d >= anchor) budget = seconds;
   }
-  return last[1];
+  return budget;
 }
 /**
  * HOW FAR A TAKE MAY BE SLOWED TO FILL ITS SLOT (owner outcome, Nov 11: "every

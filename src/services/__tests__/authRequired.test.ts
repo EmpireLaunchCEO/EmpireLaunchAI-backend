@@ -36,6 +36,8 @@ const { mobileAuth } = await import('../../middleware/mobileAuth.js');
 const { loginUser, masterLogin, logoutUser, registerUser } = await import('../../controllers/authController.js');
 const { createSession, hashSessionToken } = await import('../authSessions.js');
 const studioRoutes = (await import('../../routes/studioRoutes.js')).default;
+const authRoutes = (await import('../../routes/authRoutes.js')).default;
+const { OWNER_CONFIG } = await import('../../config/owner.js');
 
 const USER_A = '11111111-1111-4111-8111-111111111111';
 const USER_B = '22222222-2222-4222-8222-222222222222';
@@ -94,7 +96,8 @@ before(async () => {
     is_locked INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER, tier TEXT DEFAULT 'STANDARD_USER',
     role TEXT NOT NULL DEFAULT 'client',
     access_key TEXT, password_hash TEXT, is_review_mode INTEGER DEFAULT 0,
-    mobile_session_token TEXT, mobile_session_expires_at INTEGER)`);
+    mobile_session_token TEXT, mobile_session_expires_at INTEGER,
+    plan_status TEXT, plan_checked_at INTEGER, plan_detail TEXT)`);
   await exec(`CREATE TABLE auth_sessions (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
     expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER, user_agent TEXT)`);
@@ -126,6 +129,8 @@ before(async () => {
   app.post('/api/auth/master-login', masterLogin);
   // The real Studio router: identity + ownership scoping live there.
   app.use('/api/studio', studioRoutes);
+  // The real auth router, so a door added to it is a door this suite sees.
+  app.use('/shipped-auth', authRoutes);
 
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => resolve());
@@ -270,6 +275,65 @@ test('master login is REFUSED when OWNER_MASTER_KEYS is unset', async () => {
     assert.equal(res.body.token, undefined);
   } finally {
     if (saved !== undefined) process.env.OWNER_MASTER_KEYS = saved;
+  }
+});
+
+/**
+ * THE DEMO LOGIN DOOR (owner's leftovers, Dec 5).
+ *
+ * The backend ships NO door that mints a session without a real credential. The
+ * only key-based door is the owner's master key, and it is gated by an explicit
+ * environment variable (OWNER_MASTER_KEYS) that fails CLOSED: unset means the
+ * list is empty and every key is refused. These two tests are the lock:
+ *   - the shipped auth router has no demo route at all;
+ *   - with OWNER_MASTER_KEYS unset, no key signs anybody in.
+ * If a demo door is ever added, the first test fails and whoever added it has to
+ * say why it is safe. If the gate is ever loosened, the second fails.
+ */
+test('NEGATIVE: the shipped auth router has no demo login door', async () => {
+  for (const pathName of ['/shipped-auth/demo-login', '/shipped-auth/demo', '/shipped-auth/login/demo']) {
+    const res = await request(pathName, { method: 'POST', body: { email: 'a@example.com' } });
+    assert.equal(res.status, 404, `${pathName} must not exist`);
+    assert.equal(res.body?.token, undefined, `${pathName} must never mint a session`);
+  }
+});
+
+test('the owner master key is the ONLY credential-free door, and it is OFF unless OWNER_MASTER_KEYS is set', async () => {
+  const ownerId = '44444444-4444-4444-8444-444444444444';
+  const now = Date.now();
+  await exec(`INSERT INTO users (id, email, created_at, updated_at, tier, password_hash, role)
+    VALUES ('${ownerId}', '${OWNER_CONFIG.email}', ${now}, ${now}, 'STANDARD_USER', '${await legacyHash('the-real-password')}', 'client')`);
+
+  const saved = process.env.OWNER_MASTER_KEYS;
+  try {
+    // The flag is OFF: a master key typed as the password signs nobody in.
+    delete process.env.OWNER_MASTER_KEYS;
+    const off = await request('/api/auth/login', {
+      method: 'POST',
+      body: { email: OWNER_CONFIG.email, password: 'ANY-MASTER-KEY' },
+    });
+    assert.equal(off.status, 401, 'with OWNER_MASTER_KEYS unset the key is refused');
+    assert.equal(off.body.token, undefined);
+
+    // The flag is ON: the same request signs the owner in — the door is exactly
+    // the environment variable, nothing else.
+    process.env.OWNER_MASTER_KEYS = 'TESTMASTERKEY';
+    const on = await request('/api/auth/login', {
+      method: 'POST',
+      body: { email: OWNER_CONFIG.email, password: 'testmasterkey' },
+    });
+    assert.equal(on.status, 200, 'with OWNER_MASTER_KEYS set the key signs the owner in');
+    assert.equal(typeof on.body.token, 'string');
+
+    // ...and the key is still not the password: a stranger's key is refused.
+    const wrong = await request('/api/auth/login', {
+      method: 'POST',
+      body: { email: OWNER_CONFIG.email, password: 'NOT-THE-KEY' },
+    });
+    assert.equal(wrong.status, 401);
+  } finally {
+    if (saved === undefined) delete process.env.OWNER_MASTER_KEYS;
+    else process.env.OWNER_MASTER_KEYS = saved;
   }
 });
 

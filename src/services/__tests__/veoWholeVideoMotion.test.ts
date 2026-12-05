@@ -307,24 +307,31 @@ function facelessPlanFor(target: number, shapes: Array<[number, number]>) {
   return { normalized, spans, fit, takes, motionSeconds: takes.reduce((a, b) => a + b, 0) };
 }
 
-test('FACELESS: THE OWNER\'S DURATION TABLE — 10s→4s, 15s→6s, 30s→16s of Veo (20s→8s, 25s→12s interpolated), delivered within 1s; SCENE keeps planVeoSceneSpans', () => {
-  // THE TABLE AS A FUNCTION — the owner's anchors, verbatim, then linear between them.
+test('FACELESS: THE OWNER\'S DURATION TABLE — 10s→4s, 15s→6s, 30s→16s of Veo, delivered within 1s; SCENE keeps planVeoSceneSpans', () => {
+  // THE TABLE AS A FUNCTION — the owner's anchors, verbatim, and nothing else:
+  // the product offers only 10|15|30 (FACELESS_DURATIONS), so there is no
+  // interpolation to exercise.
   assert.deepEqual(VEO_FACELESS_MOTION_BUDGET_TABLE, [[10, 4], [15, 6], [30, 16]], "the owner's duration table");
   assert.equal(veoFacelessMotionBudgetSeconds(10), 4, 'a 10 second video gets 4 seconds of Veo');
   assert.equal(veoFacelessMotionBudgetSeconds(15), 6, 'a 15 second video gets 6 seconds of Veo');
   assert.equal(veoFacelessMotionBudgetSeconds(30), 16, 'a 30 second video gets 16 seconds of Veo');
-  assert.equal(veoFacelessMotionBudgetSeconds(20), 9, 'between the anchors it is linear and rounded DOWN');
-  assert.equal(veoFacelessMotionBudgetSeconds(25), 12, 'and 25s sits on the same line');
   assert.equal(veoFacelessMotionBudgetSeconds(6), 4, 'below the table nothing buys less than the 4s floor');
   assert.equal(veoFacelessMotionBudgetSeconds(60), 16, 'above the table 16s is the most any video buys');
+  // A length the product cannot produce takes the anchor at or below it, which
+  // never buys more motion than the table allows (and never interpolates).
+  for (const between of [11, 20, 25, 29]) {
+    assert.equal(
+      veoFacelessMotionBudgetSeconds(between),
+      between < 15 ? 4 : 6,
+      `${between}s is not a product length: the budget is the anchor at or below it`,
+    );
+  }
 
   // THE TAKE PLAN, per requested length: the largest legal (4|6|8s, at most two
   // calls) plan that does not exceed the budget — and the delivered length it buys.
   const cases: Array<{ target: number; shapes: Array<[number, number]>; takes: number[]; total: number }> = [
     { target: 10, shapes: [[1, 5], [2, 5]], takes: [4], total: 4 },
     { target: 15, shapes: [[1, 5], [2, 5], [3, 5]], takes: [6], total: 6 },
-    { target: 20, shapes: [[1, 5], [2, 5], [3, 5], [4, 5]], takes: [8], total: 8 },
-    { target: 25, shapes: [[1, 5], [2, 5], [3, 5], [4, 5], [5, 5]], takes: [8, 4], total: 12 },
     { target: 30, shapes: [[1, 6], [2, 6], [3, 6], [4, 6], [5, 6]], takes: [8, 8], total: 16 },
   ];
   for (const c of cases) {
