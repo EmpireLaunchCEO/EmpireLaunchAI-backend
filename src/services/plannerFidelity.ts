@@ -662,9 +662,17 @@ function findSplice(body: string, phrases: { phrase: string; re: RegExp }[]): Ph
   return best;
 }
 
+interface SpliceRemoval {
+  text: string;
+  /** True when the Nov 18 tail repair (`trimIncompleteTail`) removed a stranded
+   *  clause from the remainder. That verdict is the guarantee and it STANDS —
+   *  even when it leaves nothing to say (see the caller). */
+  trimmedTail: boolean;
+}
+
 /** Drop ONE non-integrated phrase occurrence from a sentence body and repair the
  *  junction (never leave a mid-clause break or two fragments glued). */
-function removeSplice(body: string, hit: PhraseHit): string {
+function removeSplice(body: string, hit: PhraseHit): SpliceRemoval {
   const before = body.slice(0, hit.index).replace(/\s+$/, '');
   const after = body.slice(hit.index + hit.length).replace(/^\s+/, '');
   const hostStart = clauseStartIndex(before);
@@ -673,13 +681,17 @@ function removeSplice(body: string, hit: PhraseHit): string {
   if (hostIsDangling) {
     // The clause the fragment was glued onto has no verb of its own ("…it
     // clicks — the EmpireLaunch Ai") → the WHOLE dangling clause goes with the
-    // fragment, boundary punctuation included.
+    // fragment, boundary punctuation included. This is the "no host sentence"
+    // shape, so it is NOT a Nov 18 tail trim: what is left is still hers.
     const head = before
       .slice(0, hostStart)
       .replace(/[\s\u2014\u2013;:,-]+$/, '')
       .trim();
-    if (!head) return after.trim();
-    return `${head}${after.trim() ? ` ${after.trim()}` : ''}`.replace(/\s+/g, ' ').trim();
+    if (!head) return { text: after.trim(), trimmedTail: false };
+    return {
+      text: `${head}${after.trim() ? ` ${after.trim()}` : ''}`.replace(/\s+/g, ' ').trim(),
+      trimmedTail: false,
+    };
   }
   const joined = `${before}${after ? ` ${after}` : ''}`
     .replace(/\s+/g, ' ')
@@ -691,7 +703,8 @@ function removeSplice(body: string, hit: PhraseHit): string {
   // to" — a spoken sentence that stops before it says anything. If the remainder
   // ends on a preposition/particle, or the clause it ends in has no finite verb,
   // the whole incomplete clause goes with the fragment. Clean text is untouched.
-  return trimIncompleteTail(joined);
+  const trimmed = trimIncompleteTail(joined);
+  return { text: trimmed, trimmedTail: trimmed !== joined };
 }
 
 /** Function words that cannot END a spoken clause. */
@@ -827,6 +840,9 @@ export function sanitizeComponentSpliceFromNarration(
 
   const removed: string[] = [];
   let identityKeptAny = false;
+  /** Set when the Nov 18 tail repair fired anywhere in the line: the remainder was
+   *  a stranded clause and the cut stands, whatever it leaves behind. */
+  let tailTrimmed = false;
   const chunks = text.split(/(?<=[.!?])\s+/);
   const outChunks: string[] = [];
   for (const chunk of chunks) {
@@ -845,7 +861,8 @@ export function sanitizeComponentSpliceFromNarration(
     for (let pass = 0; pass < 4; pass++) {
       const hit = findSplice(body, phrases);
       if (!hit) break;
-      const next = removeSplice(body, hit);
+      const removal = removeSplice(body, hit);
+      const next = removal.text;
       if (next === body) break;
       // THE CLIENT'S OWN SITE IS NEVER STRIPPED (owner, Dec 11): the removal
       // would take their domain / business name with it, so it is refused and
@@ -856,6 +873,7 @@ export function sanitizeComponentSpliceFromNarration(
         break;
       }
       removed.push(hit.phrase);
+      if (removal.trimmedTail) tailTrimmed = true;
       body = next;
     }
     // The refused removal leaves the line as it stood; the rest of the pass still
@@ -883,10 +901,16 @@ export function sanitizeComponentSpliceFromNarration(
   //     ("credits to get 1 thing done?") — the removed text was the subject.
   // The defect-2 cases this pass exists for leave a complete clause
   // ("…it clicks.", "…right in front of you.") and are still trimmed.
+  //
+  // BUT NOT WHEN THE TAIL REPAIR ALREADY SPOKE (owner Nov 18, restored): if the
+  // remainder was a clause with a verb that then STRANDED ("…and the process is"
+  // / "The process is"), the Nov 18 cut is the guarantee — it ends the line on the
+  // last complete clause, even when that is nothing at all. Keeping her line whole
+  // there would re-ship the very defect Nov 18 named: a line that stops on "is".
   const wordsLeft = joined ? joined.split(/\s+/).filter(Boolean).length : 0;
   const stump = wordsLeft < 3;
   const lostBackbone = !hasFiniteVerb(joined) && hasFiniteVerb(text);
-  if (stump || lostBackbone) return { text, removed, keptWholeLine: true, ...keptFlag };
+  if (!tailTrimmed && (stump || lostBackbone)) return { text, removed, keptWholeLine: true, ...keptFlag };
   return { text: joined, removed, ...keptFlag };
 }
 
