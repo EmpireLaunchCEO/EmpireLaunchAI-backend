@@ -24,7 +24,10 @@ import assert from 'node:assert/strict';
 
 import { buildComponentInventory, clientCopySentencesFor, type SceneScript } from '../sceneVideoPipelineService.js';
 import {
+  closingCtaIndex,
   enforceWholeClientSentences,
+  fitClientSentencesToScenes,
+  isClientCtaSentence,
   isFragmentOfClientSentence,
   narrationIsWholeSentences,
   sentenceKey,
@@ -133,22 +136,29 @@ test('the plan now speaks her whole sentences, in her order, and names what did 
   for (const scene of out.script) {
     assert.equal(narrationIsWholeSentences(scene.narration, HER_SENTENCES), true, `scene ${scene.sceneNumber}: ${scene.narration}`);
   }
-  assert.deepEqual(
-    out.script.map((s) => s.narration),
-    [
-      'IAre you sick and tired of paying for credits to get 1 thing done?',
-      'Spending hundreds to accomplish tasks.',
-      'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.',
-    ],
+  // 15 seconds cannot hold 110 words, so the MIDDLE of her copy is what goes.
+  // Her opening sentence and her closing CTA — the line that says her site — stay.
+  assert.equal(out.script[0]!.narration?.startsWith(HER_SENTENCES[0]!), true, 'her opening sentence leads scene 1');
+  assert.equal(
+    narrationIsWholeSentences(out.script[2]!.narration, HER_SENTENCES) &&
+      splitClientSentences(out.script[2]!.narration).includes('Joint today- go to EmpireLaunchAI.com'),
+    true,
+    `the closing scene must SAY her site: ${out.script[2]!.narration}`,
   );
-  // In her order: what she hears is a prefix of what she wrote.
-  assert.deepEqual(out.spoken, HER_SENTENCES.slice(0, 3));
-  // 15 seconds cannot hold 110 words. The rest is dropped WHOLE and named — the row
-  // is never left with a sentence cut in half.
-  assert.deepEqual(out.dropped, HER_SENTENCES.slice(3));
-  assert.equal(out.dropped.length, 5);
+  assert.deepEqual(out.reserved, { opening: HER_SENTENCES[0], cta: 'Joint today- go to EmpireLaunchAI.com' });
+  // The CTA is never one of the lines that did not fit.
+  assert.equal(out.dropped.includes('Joint today- go to EmpireLaunchAI.com'), false, 'her site line was dropped');
+  assert.equal(out.dropped.includes(HER_SENTENCES[0]!), false, 'her opening was dropped');
+  // What went is the MIDDLE of her copy — the sentences between her hook and her CTA.
+  assert.deepEqual(out.dropped, [
+    'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.',
+    'Pay a low monthly fee, type in what I want and the video is made.',
+    'Edits- upload your video and it cuts the gaps and pauses!',
+    'Save time and money, get more done without doing a lot!',
+  ]);
+  assert.equal(out.spoken.length, 4);
   // Nothing vanished: spoken + dropped is every sentence she wrote, once each.
-  assert.deepEqual([...out.spoken, ...out.dropped], HER_SENTENCES);
+  assert.deepEqual([...out.spoken, ...out.dropped].sort(), [...HER_SENTENCES].sort());
 });
 
 test('a sentence that does not fit is never halved to make it fit', () => {
@@ -193,4 +203,80 @@ test('a plan that never touched her copy is left byte-identical', () => {
   assert.equal(out.triggered, false);
   assert.deepEqual(out.changedScenes, []);
   assert.deepEqual(out.script.map((s) => s.narration), plan.map((s) => s.narration));
+});
+
+/** Her copy with NO call to action: no site, no business name, no "go to…". */
+const NO_CTA_SENTENCES = [
+  'Tired of paying for credits to get one thing done?',
+  'Spending hundreds to accomplish every small task.',
+  'Stop wasting hours doing it all yourself.',
+  'Pay a low monthly fee and the video is made for you.',
+];
+
+test('a sentence that names her site or her business counts as a CTA', () => {
+  // A verb and a domain — her row's closing line.
+  assert.equal(isClientCtaSentence('Joint today- go to EmpireLaunchAI.com'), true);
+  // The bare site, with no verb at all.
+  assert.equal(isClientCtaSentence('EmpireLaunchAI.com'), true);
+  // Her business name, with no verb and no domain.
+  assert.equal(isClientCtaSentence('Find us at Bloom and Co today'), true);
+  // "your go to platform" is a benefit, not a call to action.
+  assert.equal(isClientCtaSentence('EmpireLaunch AI is your go to platform for video'), false);
+  // A plain benefit is not a CTA either.
+  assert.equal(isClientCtaSentence('Spending hundreds to accomplish every small task.'), false);
+});
+
+test('the closing CTA is the LAST sentence of hers, never a middle one moved to the end', () => {
+  // Her row: the CTA is the last thing she wrote.
+  assert.equal(closingCtaIndex(HER_SENTENCES), HER_SENTENCES.length - 1);
+  // A middle sentence naming her business is not turned into a closing CTA: her
+  // copy may never be reordered to manufacture one.
+  assert.equal(
+    closingCtaIndex([
+      'EmpireLaunchAi gives you 60 faceless videos a month.',
+      'Stop wasting hours doing it all.',
+    ]),
+    undefined,
+  );
+  // No CTA at all → nothing reserved.
+  assert.equal(closingCtaIndex(NO_CTA_SENTENCES), undefined);
+});
+
+test('CONTROL: a brief with no CTA reserves nothing — the tail still falls off', () => {
+  const fit = fitClientSentencesToScenes(NO_CTA_SENTENCES, [3, 3, 3]);
+  assert.equal(fit.reserved.cta, undefined, 'there is no CTA in this brief to reserve');
+  assert.equal(fit.reserved.opening, NO_CTA_SENTENCES[0]);
+  // The opening is still protected; the overflow is still the tail, dropped whole.
+  assert.equal(fit.dropped.includes(NO_CTA_SENTENCES[0]!), false);
+  assert.ok(fit.dropped.length >= 1);
+  assert.equal(fit.dropped[fit.dropped.length - 1], NO_CTA_SENTENCES[NO_CTA_SENTENCES.length - 1]);
+  // Same brief through the post-plan pass: nothing reserved, nothing invented.
+  const out = enforceWholeClientSentences(
+    [{ sceneNumber: 1, duration: 6, narration: NO_CTA_SENTENCES[0] }, { sceneNumber: 2, duration: 6, narration: 'Spending hundreds to accomplish' }],
+    NO_CTA_SENTENCES,
+  );
+  assert.equal(out.reserved.cta, undefined);
+});
+
+test('her closing CTA is spoken even when the budget cannot hold anything else', () => {
+  // 4 seconds: 12 words of room, and her opening sentence alone is longer.
+  const fit = fitClientSentencesToScenes(HER_SENTENCES, [4]);
+  assert.equal(fit.reserved.cta, 'Joint today- go to EmpireLaunchAI.com');
+  assert.equal(fit.spoken.includes('Joint today- go to EmpireLaunchAI.com'), true, 'her site line must be spoken');
+  assert.equal(fit.spoken.includes(HER_SENTENCES[0]!), true, 'her opening must be spoken');
+  assert.equal(fit.dropped.includes('Joint today- go to EmpireLaunchAI.com'), false);
+  // Everything between them is what pays for it.
+  assert.deepEqual(fit.dropped, HER_SENTENCES.slice(1, -1));
+  assert.deepEqual(fit.byScene[0], [HER_SENTENCES[0], 'Joint today- go to EmpireLaunchAI.com']);
+});
+
+test('the CTA keeps its place at the end of the video, in her order', () => {
+  const fit = fitClientSentencesToScenes(HER_SENTENCES, [6, 6, 5]);
+  const last = fit.byScene[fit.byScene.length - 1]!;
+  assert.equal(last[last.length - 1], 'Joint today- go to EmpireLaunchAI.com', 'the CTA closes the last scene');
+  // Her order is never broken: the sentences spoken are in the order she wrote them.
+  const order = fit.spoken.map((s) => HER_SENTENCES.indexOf(s));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  // A middle sentence is never promoted into the CTA slot.
+  assert.equal(fit.byScene[0]![0], HER_SENTENCES[0]);
 });

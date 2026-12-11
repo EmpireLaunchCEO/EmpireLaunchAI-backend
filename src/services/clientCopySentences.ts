@@ -19,9 +19,17 @@
  *      fit the length she picked is DROPPED WHOLE and named — never halved, never
  *      silently lost.
  *
+ *   3. HER CLOSING CTA IS RESERVED FIRST AND NEVER DROPPED (owner, Dec 11). The
+ *      15s fit dropped her LAST sentence — "Joint today- go to EmpireLaunchAI.com"
+ *      — so the video never said her site, it only flashed it. The closing CTA is
+ *      now given its room BEFORE anything else, so a copy that does not fit loses
+ *      MIDDLE sentences and keeps her opening sentence and her closing CTA.
+ *
  * These are pure functions over her own strings; every fixture in the suite is the
  * text this row actually stored.
  */
+
+import { extractClientIdentity } from './requestedVisuals.js';
 
 export interface ConversationTurnLike {
   role?: string;
@@ -219,49 +227,155 @@ export function narrationSpeaksSentence(narration: unknown, sentence: unknown): 
   return sentenceKey(narration).includes(key);
 }
 
+/** A call to action: the verbs a client uses to send someone to their site or
+ *  their door. Matched on the folded key, so case and punctuation do not matter. */
+const CTA_PHRASE_RE = new RegExp(
+  '\\b(?:go\\s+to|goto|visit|check\\s+(?:us\\s+)?out|head\\s+to|shop\\s+(?:now|at)|sign\\s+up|' +
+    'find\\s+us\\s+at|order\\s+(?:now|today|at)|buy\\s+(?:now|today|at)|book\\s+(?:now|today|at)|' +
+    'get\\s+started|join\\s+(?:us|today|now)|link\\s+in\\s+bio|dm\\s+(?:us|me)|follow\\s+(?:us|me)|' +
+    'subscribe|download\\s+(?:the\\s+app|now)|try\\s+it|start\\s+(?:today|now|free)|call\\s+(?:us|today)|' +
+    'grab\\s+yours|shop\\s+the|www\\.|https?://)\\b',
+  'i',
+);
+
+/** A domain inside her sentence ("EmpireLaunchAI.com", "www.bloomandco.com"). */
+const DOMAIN_IN_SENTENCE_RE = /\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b/i;
+
+/** "your go to platform" is a benefit, not a call to action — the word "to" after
+ *  a possessive is not a verb. Folded away before the CTA verbs are looked for. */
+function stripGoToIdiom(key: string): string {
+  return key.replace(/\b(?:your|my|our|their|his|her|the|a)\s+go\s+to\b/g, 'go-to-platform');
+}
+
+/** TRUE when this sentence is a call to action: it names her SITE or her BUSINESS
+ *  (owner, Dec 11 — "a sentence naming her site or business counts as CTA"), or it
+ *  tells the viewer to do something ("go to…", "visit…", "sign up…", "link in bio").
+ *  Pure. */
+export function isClientCtaSentence(sentence: unknown, identity: string[] = []): boolean {
+  const key = sentenceKey(sentence);
+  if (!key) return false;
+  const folded = stripGoToIdiom(key);
+  if (DOMAIN_IN_SENTENCE_RE.test(folded)) return true;
+  const tokens = identity.map(sentenceKey).filter((t) => t.length >= 4);
+  if (tokens.some((t) => folded.includes(t))) return true;
+  return CTA_PHRASE_RE.test(folded);
+}
+
+/** The index of her CLOSING CTA in her own copy, or undefined when she wrote none.
+ *  Her identity (their site, the business name inside it) is read from her own
+ *  words; a caller may hand in extra tokens. The CTA is only ever the LAST sentence
+ *  she wrote, or a run of qualifying sentences at the end — her copy is never
+ *  reordered to make a CTA out of a middle sentence. Pure. */
+export function closingCtaIndex(sentences: string[], identity: string[] = []): number | undefined {
+  const clean = sentences.filter((s) => sentenceKey(s).length > 0);
+  if (!clean.length) return undefined;
+  const tokens = [...identity, ...extractClientIdentity(clean.join(' '))];
+  for (let i = clean.length - 1; i >= 0; i--) {
+    if (!isClientCtaSentence(clean[i], tokens)) continue;
+    // Everything after it must also qualify, or reserving it would move her copy.
+    const tailAllQualify = clean.slice(i + 1).every((s) => isClientCtaSentence(s, tokens));
+    return tailAllQualify ? i : undefined;
+  }
+  return undefined;
+}
+
 export interface SentenceFit {
   /** Whole sentences assigned to each scene, in her order. */
   byScene: string[][];
   spoken: string[];
   /** Sentences that did not fit — dropped WHOLE, in her order. */
   dropped: string[];
+  /** What was given its room first and can never appear in `dropped`: her opening
+   *  sentence, and her closing CTA when her copy has one. */
+  reserved: { opening?: string; cta?: string };
 }
 
 /** SPEAKING TIME IS THE BUDGET (owner: "15 seconds means 15"). Her sentences are
  *  placed in her own order, each one WHOLE, into the room a scene actually has
  *  (3 spoken words a second — the same rate estimateNarrationRoom uses). A sentence
  *  that will not fit the scene moves to the next one; one that fits nowhere is
- *  dropped whole and returned in `dropped`. Pure. */
+ *  dropped whole and returned in `dropped`. Pure.
+ *
+ *  HER OPENING AND HER CLOSING CTA COME FIRST (owner, Dec 11 — run e23c62c9). The
+ *  old fit filled the scenes from the top and let the tail fall off, so the one
+ *  sentence that sends the viewer to her site was the one thrown away: the video
+ *  flashed her domain and never said it. Their room is now taken off the budget
+ *  before a single middle sentence is placed — her first sentence in the first
+ *  scene, her CTA in the last one — so a copy that is too long loses MIDDLE
+ *  sentences and keeps both ends. Neither can ever appear in `dropped`. */
 export function fitClientSentencesToScenes(
   sentences: string[],
   durations: number[],
-  opts: { wordsPerSec?: number } = {},
+  opts: { wordsPerSec?: number; identity?: string[] } = {},
 ): SentenceFit {
   const wps = opts.wordsPerSec && opts.wordsPerSec > 0 ? opts.wordsPerSec : 3;
   const byScene: string[][] = durations.map(() => []);
-  const spoken: string[] = [];
-  const dropped: string[] = [];
-  if (!sentences.length || !durations.length) return { byScene, spoken, dropped: sentences.slice() };
-  let index = 0;
-  for (let scene = 0; scene < durations.length && index < sentences.length; scene++) {
-    const duration = Number(durations[scene]);
-    let room = Math.max(0, Math.floor((Number.isFinite(duration) ? duration : 0) * wps));
-    while (index < sentences.length) {
-      const sentence = sentences[index] as string;
-      const words = sentenceWordCount(sentence);
-      if (words === 0) {
-        index++;
-        continue;
-      }
-      if (words > room) break;
-      byScene[scene]!.push(sentence);
-      spoken.push(sentence);
-      room -= words;
-      index++;
-    }
+  const reserved: { opening?: string; cta?: string } = {};
+  if (!sentences.length || !durations.length) {
+    return { byScene, spoken: [], dropped: sentences.slice(), reserved };
   }
-  for (; index < sentences.length; index++) dropped.push(sentences[index] as string);
-  return { byScene, spoken, dropped };
+  const clean = sentences.filter((s) => sentenceWordCount(s) > 0);
+  if (!clean.length) return { byScene, spoken: [], dropped: sentences.slice(), reserved };
+
+  const lastSlot = durations.length - 1;
+  const room = durations.map((d) => {
+    const n = Number(d);
+    return Math.max(0, Math.floor((Number.isFinite(n) ? n : 0) * wps));
+  });
+  const middles: string[][] = durations.map(() => []);
+  const keep = new Set<number>();
+
+  // HER FIRST SENTENCE — her hook — is spoken whatever the budget says.
+  const opening = clean[0] as string;
+  keep.add(0);
+  reserved.opening = opening;
+  room[0] = (room[0] as number) - sentenceWordCount(opening);
+
+  // HER CLOSING CTA — the line that says her site — is reserved before anything
+  // else, in the last scene, so it is never the sentence that falls off the end.
+  const ctaIdx = closingCtaIndex(clean, opts.identity ?? []);
+  let cta: string | undefined;
+  if (ctaIdx !== undefined && !keep.has(ctaIdx)) {
+    cta = clean[ctaIdx] as string;
+    keep.add(ctaIdx);
+    reserved.cta = cta;
+    room[lastSlot] = (room[lastSlot] as number) - sentenceWordCount(cta);
+  } else if (ctaIdx !== undefined) {
+    reserved.cta = clean[ctaIdx] as string;
+  }
+
+  // The middle of her copy fills whatever room is left, in her order.
+  let cursor = 0;
+  for (let i = 0; i < clean.length; i++) {
+    if (keep.has(i)) continue;
+    const sentence = clean[i] as string;
+    const words = sentenceWordCount(sentence);
+    let slot = -1;
+    for (let s = cursor; s <= lastSlot; s++) {
+      if ((room[s] as number) >= words) {
+        slot = s;
+        break;
+      }
+    }
+    if (slot === -1) continue;
+    middles[slot]!.push(sentence);
+    room[slot] = (room[slot] as number) - words;
+    cursor = slot;
+  }
+
+  for (let s = 0; s <= lastSlot; s++) {
+    const lines = [...(middles[s] as string[])];
+    if (s === 0) lines.unshift(opening);
+    if (cta && s === lastSlot) lines.push(cta);
+    byScene[s] = lines;
+  }
+
+  // What is spoken and what is dropped is read back off the placement, in her
+  // order, so every sentence of hers is exactly one of the two.
+  const placedKeys = new Set(byScene.flat().map(sentenceKey));
+  const spoken = clean.filter((s) => placedKeys.has(sentenceKey(s)));
+  const dropped = clean.filter((s) => !placedKeys.has(sentenceKey(s)));
+  return { byScene, spoken, dropped, reserved };
 }
 
 export interface WholeSentenceResult<S> {
@@ -275,6 +389,9 @@ export interface WholeSentenceResult<S> {
   dropped: string[];
   /** 1-based scene numbers left exactly as they were because nothing fit them. */
   unassignedScenes: number[];
+  /** Her opening sentence and her closing CTA — given their room FIRST, so they can
+   *  never be in `dropped` (owner, Dec 11). `cta` is absent when her copy has none. */
+  reserved: { opening?: string; cta?: string };
 }
 
 /** THE POST-PLAN GUARANTEE. When a plan speaks the client's own copy, every line it
@@ -287,7 +404,7 @@ export interface WholeSentenceResult<S> {
 export function enforceWholeClientSentences<S extends { narration?: string | null; duration?: number; sceneNumber?: number }>(
   script: S[],
   sentences: string[],
-  opts: { wordsPerSec?: number; protect?: Array<string | null | undefined> } = {},
+  opts: { wordsPerSec?: number; protect?: Array<string | null | undefined>; identity?: string[] } = {},
 ): WholeSentenceResult<S> {
   const clean = sentences.filter((s) => sentenceKey(s).length > 0);
   /** What the plan actually says, read back off it: every sentence of hers is either
@@ -298,7 +415,7 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     return { spoken, dropped };
   };
   if (!Array.isArray(script) || !script.length || !clean.length) {
-    return { script, triggered: false, changedScenes: [], spoken: [], dropped: [], unassignedScenes: [] };
+    return { script, triggered: false, changedScenes: [], spoken: [], dropped: [], unassignedScenes: [], reserved: {} };
   }
   const protectKeys = (opts.protect ?? [])
     .map((p) => sentenceKey(p))
@@ -318,7 +435,7 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     (scene, i) => !protectedScenes.has(i) && overlapClientSentences(scene.narration, clean).length > 0,
   );
   if (!derived) {
-    return { script, triggered: false, changedScenes: [], ...report(script), unassignedScenes: [] };
+    return { script, triggered: false, changedScenes: [], ...report(script), unassignedScenes: [], reserved: {} };
   }
   const slots = script.filter((_, i) => !protectedScenes.has(i));
   const fit = fitClientSentencesToScenes(
@@ -362,5 +479,6 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     changedScenes,
     ...report(result),
     unassignedScenes,
+    reserved: fit.reserved,
   };
 }
