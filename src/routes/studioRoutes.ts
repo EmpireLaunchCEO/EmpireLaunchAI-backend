@@ -16,7 +16,7 @@ import { eq, and, gte, count, desc, asc, ne, sql } from 'drizzle-orm';
 import { mobileAuth } from '../middleware/mobileAuth.js';
 import { denyDemo } from '../middleware/demoRefusal.js';
 import { r2Storage } from '../services/r2StorageService.js';
-import { sceneVideoPipelineService, MAX_SCENE_DURATION, resolveSourceImagePlacementInput } from '../services/sceneVideoPipelineService.js';
+import { sceneVideoPipelineService, MAX_SCENE_DURATION, PlanApprovalError, resolveSourceImagePlacementInput } from '../services/sceneVideoPipelineService.js';
 import { isSceneUnavailableError, sceneRefusalBody } from '../services/sceneAccess.js';
 import { VIDEO_MOODS, isValidMood, parseVoiceChoice } from '../services/voiceOptions.js';
 import { validateOverlayPayload } from '../services/assemblyOverlays.js';
@@ -24,6 +24,20 @@ import { loadLockedFacts, saveLockedFacts } from '../services/memoryService.js';
 import { restrictEditorReply } from '../services/editConsultantScope.js';
 import { usageService } from '../services/usageService.js';
 
+/**
+ * THE PLAN-THEN-RENDER REFUSALS (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md). A refusal here
+ * means NOTHING WAS MADE: it is answered with the sentence the client reads and the code
+ * that names its cause, never a 500 and never a generic apology.
+ */
+function isPlanApprovalError(error: any): error is PlanApprovalError {
+  return error instanceof PlanApprovalError || error?.name === 'PlanApprovalError';
+}
+function planRefusalStatus(code: PlanApprovalError['code']): number {
+  if (code === 'PROJECT_NOT_FOUND') return 404;
+  // PLAN_NOT_APPROVED / PLAN_CHANGED / PLAN_ALREADY_RENDERING: the request conflicts
+  // with the stored plan, so the caller is answered — not retried, not guessed at.
+  return 409;
+}
 const router = Router();
 
 // Postgres `uuid` columns reject anything else with a 500 — guard before querying.
@@ -1242,7 +1256,7 @@ router.post('/video-project', mobileAuth, async (req: Request, res: Response) =>
     if (!overlaysInput.ok) {
       return res.status(400).json({ status: 'error', error: overlaysInput.error });
     }
-    const projectId = await sceneVideoPipelineService.createProject({
+    const projectInput = {
       userId: resolvedUserId,
       title: title || idea.slice(0, 80),
       idea,
@@ -1265,7 +1279,28 @@ router.post('/video-project', mobileAuth, async (req: Request, res: Response) =>
       sourceImagePlacement: placementInput.placement ?? undefined,
       conversation,
       components,
-    });
+    };
+    // ── PHASE 1 OF THE LAUNCH: THE PLAN, NOT THE RENDER (owner, Dec 11) ─────────────
+    // `planOnly:true` builds and stores the plan on a DRAFT project and returns the exact
+    // spoken lines, the dropped list and the end card — no image, no voice, no Veo, no
+    // quota. The client reads the words, then `POST /video-project/:id/render` renders
+    // that same stored plan and refuses if it would say anything else.
+    const planOnly = req.body.planOnly === true || req.body.planOnly === 'true';
+    if (planOnly) {
+      const planned = await sceneVideoPipelineService.planProject(projectInput);
+      return res.status(200).json({
+        status: 'awaiting-approval',
+        projectId: planned.projectId,
+        preview: planned.preview,
+        // Flattened for the chat, so the caller never has to dig for the words.
+        spokenLines: planned.preview.spokenLines,
+        dropped: planned.preview.droppedLines,
+        endFlash: planned.preview.endFlash,
+        costUsd: 0,
+        quotaConsumed: false,
+      });
+    }
+    const projectId = await sceneVideoPipelineService.createProject(projectInput);
     return res.status(202).json({ status: 'processing', projectId });
   } catch (error: any) {
     process.stderr.write(`[SCENE_PIPELINE] route_create_failed error=${error.message}\n`);
@@ -1295,6 +1330,33 @@ router.post('/video-project', mobileAuth, async (req: Request, res: Response) =>
     // silently picking one and rendering the wrong narration.
     if (error?.code === 'SCRIPT_CONFLICT') {
       return res.status(422).json({ status: 'error', error: error.clientMessage || error.message, code: error.code });
+    }
+    // A PLAN THAT WOULD NOT SAY HER WORDS ASKS, IT DOES NOT SHOW A BROKEN SCRIPT
+    // (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md): the plan failed loudly, nothing was
+    // rendered, and the client is asked rather than shown something she never wrote.
+    if (isPlanApprovalError(error)) {
+      return res.status(planRefusalStatus(error.code)).json({ status: 'error', error: error.clientMessage, code: error.code });
+    }
+    return res.status(500).json({ status: 'error', error: error.message });
+  }
+});
+/**
+ * PHASE 2 — RENDER THE APPROVED SCRIPT (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md).
+ *
+ * The stored plan is rendered UNCHANGED. If the script the worker would read is not the
+ * one that was approved — a different line, a different length, a different scene count —
+ * the request STOPS with PLAN_CHANGED and nothing is bought.
+ */
+router.post('/video-project/:id/render', mobileAuth, async (req: Request, res: Response) => {
+  try {
+    const resolvedUserId = await resolveUserId(String((req as any).userId));
+    if (!resolvedUserId) return res.status(401).json({ status: 'error', error: 'Valid userId is required' });
+    const result = await sceneVideoPipelineService.renderApprovedProject(String(req.params.id), resolvedUserId);
+    return res.status(202).json({ status: result.status, projectId: result.projectId });
+  } catch (error: any) {
+    process.stderr.write(`[SCENE_PIPELINE] route_render_approved_failed error=${error.message}\n`);
+    if (isPlanApprovalError(error)) {
+      return res.status(planRefusalStatus(error.code)).json({ status: 'error', error: error.clientMessage, code: error.code, projectId: String(req.params.id) });
     }
     return res.status(500).json({ status: 'error', error: error.message });
   }

@@ -58,6 +58,11 @@ import { COST_PREFLIGHT_FAILED_CODE, photoFileName, runCostPreflight, type CostP
 import { applyAnswerToSelections, assembleVideoChat, buildPlannerConversationSection, buildRefusalAsk, chatMetadata, componentRefusalAsk, storedChatFromMetadata, type StoredVideoChat, type VideoChatTurn, type VideoSelections } from './videoChatTurns.js';
 // ONE RETRY, THEN ONE SPECIFIC QUESTION: the shared ladder the repair pass walks.
 import { retryThenAsk } from './retryThenAsk.js';
+// THE WORDS BEFORE THE MONEY (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md): the Faceless
+// launch is split into a $0 plan the client reads and a render of that exact plan.
+// The preview is read off the rows the worker will read, and the approval is a
+// fingerprint of them, so "renders the approved plan" is a comparison, not a promise.
+import { approvedPlanDiffers, buildScriptPreview, planHash, scriptLinesFromScenes, type EndFlashSpec, type PlannedLine, type ScriptPreview } from './scriptPreview.js';
 // ONE OR TWO PEOPLE, THE SAME PEOPLE, IN EVERY SCENE (owner, Nov 30 2026): the plan
 // names the cast and the room, the anchor scene's still is rendered FIRST, and that
 // picture — not a sentence — is what every other scene's image call and the Veo call
@@ -145,7 +150,13 @@ export interface VideoProjectInput { userId: string; title: string; idea: string
   replyToProjectId?: string;
   /** Her answer to the refusal's question, when the caller knows it explicitly. Absent ⇒
    *  the last new client turn of `conversation` IS the answer. */
-  answer?: string; }
+  answer?: string;
+  /** PLAN, DO NOT RENDER (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md). When true the
+   *  launch builds the plan, the client-copy fit, the dropped list and the end-flash
+   *  spec, stores them on a DRAFT project and starts NO render: no image, no voice, no
+   *  Veo, no quota. The exact spoken lines are then read back for the client to approve
+   *  (see `planProject` / `renderApprovedProject`). Absent ⇒ today's behaviour. */
+  planOnly?: boolean; }
 /** NO-VOICEOVER MODE (owner directive): `voice:'none'` means the scene narration
  *  text is NEVER sent to GPT-Audio — no audioUrl, no narration track, and the
  *  final MP4 is silent by design (0 audio streams is OK for QC when voice==='none').
@@ -4671,6 +4682,18 @@ export function buildPlannerRequest(params: {
   const { cleanIdea, duration, sceneCount, perScene, constrain, toneHint, moodHint, srcHint, componentsSection, styleSection = '', timeBudgetSection, actionSection, avatarSection, dictation = '', conversationSection = '', castSection = '', frameSection = '' } = params;
   return `Create a JSON scene script using ONLY this clean creative brief: ${cleanIdea}. Do not narrate consultant dialogue, planning notes, questions, UI instructions, or chat history.${finishedCopySection} The final video is ${duration} seconds long, planned as exactly ${sceneCount} short scenes of about ${perScene} seconds each (the whole scenes array must sum to EXACTLY ${dissolveCompensatedSceneSum(duration, sceneCount).toFixed(1)}s — the ${Math.round(DISSOLVE_OVERLAP_SECONDS*1000)}ms xfades at each seam overlap adjacent scenes, so the DELIVERED file lands at exactly ${duration}s).${constrain}${toneHint}${moodHint}${srcHint}${conversationSection}${castSection}${frameSection}\n\nSTORY ARC REQUIREMENT (mandatory)\n: because this is a longer video, the scenes MUST form a coherent multi-scene progression with ONE continuous subject (never random unrelated clips). Structure it as: the first ~25% establishes the hook/subject, the middle ~50% develops the subject and shows the transformation or key benefit, and the final ~25% delivers the payoff and a clear call-to-action. Each scene must ADVANCE the story from the previous one — do NOT repeat the opening scene multiple times. Keep the same subject, setting, and visual identity across every scene so the video feels continuous.${componentsSection}${styleSection}${timeBudgetSection}${actionSection}${avatarSection}\n\nUNIQUENESS REQUIREMENT (mandatory): every scene's visualPrompt must describe a DIFFERENT moment, action, camera angle, or stage of the story that moves it forward — a unique scene-specific visual. It is NOT acceptable to give multiple scenes the same visual with only a change of "variant"/"angle"/"color"; if scenes 1-3 look the same, you have failed. Each of the ${sceneCount} visualPrompt and narration values must be distinct from the others.${dictation}`;
 }
+/** A refusal from the plan-then-render split (owner, Dec 11). It names its cause and
+ *  carries the sentence the client reads — never a sentence about money. */
+export class PlanApprovalError extends Error {
+  code: 'PROJECT_NOT_FOUND' | 'PLAN_NOT_APPROVED' | 'PLAN_CHANGED' | 'PLAN_ALREADY_RENDERING';
+  clientMessage: string;
+  constructor(code: PlanApprovalError['code'], clientMessage: string) {
+    super(`${code}: ${clientMessage}`);
+    this.name = 'PlanApprovalError';
+    this.code = code;
+    this.clientMessage = clientMessage;
+  }
+}
 export class SceneVideoPipelineService {
   async createProject(input: VideoProjectInput): Promise<string> {
     // SCENE-BASED IS PARKED (owner Nov 9). The Studio box is hidden from client
@@ -5730,7 +5753,39 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
           }
         : {}),
     };
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    // ── THE WORDS BEFORE THE MONEY (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md) ────────
+    // A PLAN-ONLY launch stores the plan, the scene durations, the client-copy fit, the
+    // dropped list and the end-flash spec on a DRAFT row and starts NO render: no image,
+    // no voice, no Veo, and no quota (nothing is completed, so nothing is counted). The
+    // spoken script is read off `planned` — the very lines written to video_scenes below —
+    // and fingerprinted, so the render can be held to exactly what she approved.
+    const approvedPlan = input.planOnly && creation.startRender
+      ? (() => {
+          const lines: PlannedLine[] = planned.map((sc) => ({
+            scene: sc.sceneNumber,
+            duration: sc.duration,
+            line: String(sc.narration ?? '').trim(),
+          }));
+          return {
+            status: 'awaiting-approval' as const,
+            createdAt: new Date().toISOString(),
+            durationSeconds: duration,
+            lines,
+            planHash: planHash(lines),
+            sentences: clientCopyMeta?.sentences ?? [],
+            dropped: clientCopyMeta?.dropped ?? [],
+            silentScenes: clientCopySilentScenes.slice(),
+            endFlash: (requested.endFlash ?? null) as EndFlashSpec | null,
+            costUsd: 0,
+            quotaConsumed: false,
+          };
+        })()
+      : null;
+    if (approvedPlan) {
+      trace(`plan_only project=${projectId} scenes=${approvedPlan.lines.length} spoken=${approvedPlan.lines.filter((l) => l.line).length} dropped=${approvedPlan.dropped.length} hash=${approvedPlan.planHash.slice(0, 12)} — stored as a draft, nothing rendered, no quota spent`);
+    }
+    const storedStatus = approvedPlan ? 'draft' : creation.status;
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:storedStatus,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(approvedPlan?{approvedPlan}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
@@ -5771,17 +5826,28 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       }};
     }));
     trace(`project_created id=${projectId} scenes=${planned.length} spans=${spanPlans.length}`);
-    if (creation.startRender) void this.processProject(projectId, input.userId).catch(async (e:any)=>{
+    // A PLAN-ONLY LAUNCH STOPS HERE (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md): the plan
+    // is stored on a draft row and NOTHING is rendered until the client approves the
+    // exact words. A rendering launch (and every existing caller) is unchanged.
+    if (creation.startRender && !input.planOnly) this.startRender(projectId, input.userId);
+    return projectId;
+  }
+
+  /** START THE WORKER, AND NEVER LET ITS DEATH KEEP THE CLIENT'S QUOTA (owner, Nov 23:
+   *  "IF a video fails for a client, their video count doesn't get reduced, especially
+   *  if it doesn't run"). The worker settles its own receipt on every failure it can
+   *  see (scene failures, a store failure, an assembly error), but a throw that escapes
+   *  processProject — a crash before generation, a restart, a dependency failing on the
+   *  way in — used to leave the submission receipt at payload.status='processing'
+   *  forever, and the row kept spending a slot. It is settled here as a terminal
+   *  failure with the reason, so the count releases immediately instead of waiting for
+   *  the in-flight window to expire.
+   *
+   *  Shared by the one-shot launch (createProject) and the approved-plan render
+   *  (renderApprovedProject), so both paths fail the same way. */
+  private startRender(projectId: string, userId: string): void {
+    void this.processProject(projectId, userId).catch(async (e:any)=>{
       trace(`worker_unhandled project=${projectId} error=${e?.message}`);
-      // A RENDER THAT DIES MUST NOT KEEP THE CLIENT'S QUOTA (owner, Nov 23: "IF a
-      // video fails for a client, their video count doesn't get reduced, especially
-      // if it doesn't run"). The worker settles its own receipt on every failure it
-      // can see (scene failures, a store failure, an assembly error), but a throw
-      // that escapes processProject — a crash before generation, a restart, a
-      // dependency failing on the way in — used to leave the submission receipt at
-      // payload.status='processing' forever, and the row kept spending a slot. It is
-      // settled here as a terminal failure with the reason, so the count releases
-      // immediately instead of waiting for the in-flight window to expire.
       const reason = e?.clientMessage || e?.message || 'The render stopped before it could finish';
       try {
         await db.update(schema.videoProjects).set({
@@ -5792,9 +5858,117 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       } catch (projErr:any) {
         trace(`worker_unhandled_project_mark_failed project=${projectId} error=${projErr?.message}`);
       }
-      await this.settleSubmissionReceipt(projectId, input.userId, { status: 'failed', error: reason });
+      await this.settleSubmissionReceipt(projectId, userId, { status: 'failed', error: reason });
     });
-    return projectId;
+  }
+
+  /**
+   * PHASE 1 — THE PLAN, AND NOTHING ELSE (owner, Dec 11 — SCRIPT-BEFORE-RENDER.md).
+   *
+   * Builds the plan, the scene durations, the client-copy fit, the dropped list and the
+   * end-flash spec exactly as a launch does, stores them on a DRAFT project, and returns
+   * the LITERAL strings the video will speak — read back off the scene rows the worker
+   * will read, so the preview cannot describe a different script from the one that would
+   * render. No image call, no voice call, no Veo call, no quota: a plan costs nothing.
+   */
+  async planProject(input: VideoProjectInput): Promise<{ projectId: string; status: 'awaiting-approval'; preview: ScriptPreview }> {
+    const projectId = await this.createProject({ ...input, planOnly: true });
+    const preview = await this.readScriptPreview(projectId, input.userId);
+    return { projectId, status: 'awaiting-approval', preview };
+  }
+
+  /** The approved script of a planned project, read off the rows the worker reads. */
+  async readScriptPreview(projectId: string, userId: string): Promise<ScriptPreview> {
+    const [row] = await db.select().from(schema.videoProjects).where(and(
+      eq(schema.videoProjects.id, projectId),
+      eq(schema.videoProjects.userId, userId),
+    )).limit(1);
+    if (!row) {
+      throw new PlanApprovalError('PROJECT_NOT_FOUND', 'I could not find that video.');
+    }
+    const meta = ((row.metadata as any) || {});
+    const approved = meta.approvedPlan;
+    if (!approved || !Array.isArray(approved.lines) || !approved.planHash) {
+      throw new PlanApprovalError(
+        'PLAN_NOT_APPROVED',
+        'This video has no script to show yet, so nothing was made. Let me build the plan first — I will show you the exact lines before anything is rendered.',
+      );
+    }
+    const scenes = await db.select().from(schema.videoScenes)
+      .where(eq(schema.videoScenes.projectId, projectId))
+      .orderBy(asc(schema.videoScenes.sceneNumber));
+    const lines = scriptLinesFromScenes(scenes);
+    const differs = approvedPlanDiffers(approved.lines as PlannedLine[], lines);
+    if (differs) {
+      // The stored script is not the plan on the row any more: show the truth, never the
+      // record — a preview that lies about the words is worse than no preview.
+      trace(`script_preview_differs project=${projectId} why=${differs}`);
+    }
+    return buildScriptPreview({
+      projectId,
+      durationSeconds: Number(approved.durationSeconds ?? meta.selectedDurationSeconds ?? 0),
+      spokenLines: lines,
+      sentences: Array.isArray(approved.sentences) ? approved.sentences : [],
+      droppedLines: Array.isArray(approved.dropped) ? approved.dropped : [],
+      silentScenes: Array.isArray(approved.silentScenes) ? approved.silentScenes : [],
+      endFlash: (approved.endFlash ?? null) as EndFlashSpec | null,
+    });
+  }
+
+  /**
+   * PHASE 2 — RENDER THE APPROVED PLAN, UNCHANGED (owner, Dec 11).
+   *
+   * The worker reads the scene rows; this method proves those rows ARE the script the
+   * client approved (same scenes, same lengths, same words — by fingerprint) BEFORE it
+   * starts, and refuses instead of shipping a different video. Nothing here re-plans:
+   * the planner is never called on this path.
+   */
+  async renderApprovedProject(projectId: string, userId: string): Promise<{ projectId: string; status: 'processing' }> {
+    const [row] = await db.select().from(schema.videoProjects).where(and(
+      eq(schema.videoProjects.id, projectId),
+      eq(schema.videoProjects.userId, userId),
+    )).limit(1);
+    if (!row) {
+      throw new PlanApprovalError('PROJECT_NOT_FOUND', 'I could not find that video.');
+    }
+    const meta = ((row.metadata as any) || {});
+    const approved = meta.approvedPlan;
+    if (!approved || !Array.isArray(approved.lines) || !approved.planHash) {
+      throw new PlanApprovalError(
+        'PLAN_NOT_APPROVED',
+        'There is no approved script on this video, so I did not render anything. I will show you the exact lines first, and nothing is made until you approve them.',
+      );
+    }
+    if (row.status === 'generating' || row.status === 'assembling') {
+      throw new PlanApprovalError(
+        'PLAN_ALREADY_RENDERING',
+        'This video is already being made from your approved script. I will show it to you as soon as it is ready.',
+      );
+    }
+    const scenes = await db.select().from(schema.videoScenes)
+      .where(eq(schema.videoScenes.projectId, projectId))
+      .orderBy(asc(schema.videoScenes.sceneNumber));
+    const current = scriptLinesFromScenes(scenes);
+    const differs = approvedPlanDiffers(approved.lines as PlannedLine[], current)
+      ?? (planHash(current) !== String(approved.planHash) ? 'the script fingerprint changed' : null);
+    if (differs) {
+      trace(`render_refused_plan_changed project=${projectId} why=${differs} — nothing was bought`);
+      throw new PlanApprovalError(
+        'PLAN_CHANGED',
+        `The script I would render is not the one you approved (${differs}), so I stopped instead of making a different video. Nothing was made. Shall I show you the new lines to approve?`,
+      );
+    }
+    const approvedAt = new Date().toISOString();
+    await db.update(schema.videoProjects).set({
+      status: 'generating',
+      metadata: mergeCompletionMetadata(await liveProjectMetadata(projectId, meta), {
+        approvedPlan: { ...approved, status: 'approved', approvedAt },
+      }),
+      updatedAt: new Date(),
+    }).where(eq(schema.videoProjects.id, projectId));
+    trace(`render_approved project=${projectId} scenes=${current.length} hash=${String(approved.planHash).slice(0, 12)} — rendering the approved script unchanged`);
+    this.startRender(projectId, userId);
+    return { projectId, status: 'processing' };
   }
 
   /** Write the failed row for a $0 pre-flight refusal, with the reason on it.

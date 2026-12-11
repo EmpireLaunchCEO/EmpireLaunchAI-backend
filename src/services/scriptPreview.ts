@@ -1,0 +1,174 @@
+/**
+ * THE WORDS BEFORE THE MONEY (owner decision, Dec 11 — SCRIPT-BEFORE-RENDER.md).
+ *
+ * Twenty-eight renders have been judged bad, and every one of them was discovered
+ * AFTER it was paid for. The cheapest defect filter we own is two lines of text shown
+ * before anything is bought. So the Faceless launch is split in two:
+ *
+ *   PHASE 1 — plan (cheap): the plan, the scene durations, the client-copy fit, the
+ *             dropped list and the end-flash spec are built and stored on a DRAFT
+ *             project. No image, voice or Veo call. No quota.
+ *   PHASE 2 — render: the stored plan is rendered UNCHANGED. If the script the worker
+ *             would read is not the script that was approved, the render STOPS instead
+ *             of shipping a different video.
+ *
+ * Everything here is pure (zero LLM, zero paid calls, zero DB) so the two rules that
+ * matter are unit-testable:
+ *
+ *   1. the preview shows the LITERAL strings the video will speak, read off the same
+ *      scene rows the worker will read — never a summary, never a paraphrase;
+ *   2. the approval is a FINGERPRINT of those rows, so "renders the approved plan" is
+ *      a comparison and not a promise.
+ */
+import { createHash } from 'crypto';
+
+/** One spoken line of the video: the scene that says it, how long that scene is, and
+ *  the exact string it speaks (empty string = the scene says nothing). */
+export interface PlannedLine {
+  scene: number;
+  duration: number;
+  line: string;
+}
+
+export interface EndFlashSpec {
+  text: string;
+  position?: string;
+  durationSec?: number;
+}
+
+/** What the client is shown before a render is paid for. */
+export interface ScriptPreview {
+  projectId: string;
+  status: 'awaiting-approval';
+  /** The length the client selected. */
+  durationSeconds: number;
+  /** The exact spoken lines, in order, one per scene — as they will be spoken. */
+  spokenLines: PlannedLine[];
+  /** Every sentence of the client's copy, whole, in her order. */
+  lines: string[];
+  /** The sentences of hers that did not fit — NAMED, never silently lost. */
+  droppedLines: string[];
+  /** Scenes that will say nothing (no sentence of hers fitted there). */
+  silentScenes: number[];
+  /** The end card, exactly as it will flash. */
+  endFlash: EndFlashSpec | null;
+  /** A plan costs the client nothing: no image, voice or Veo call, no quota. */
+  costUsd: 0;
+  quotaConsumed: false;
+  /** The fingerprint the render is held to. */
+  planHash: string;
+  /** The same words as one chat turn, ready to print (never re-worded). */
+  chatMessage: string;
+}
+
+/** Read the spoken script off the rows the WORKER will read (videoScenes), so the
+ *  preview can never describe a different script from the one that renders. */
+export function scriptLinesFromScenes(
+  scenes: Array<{ sceneNumber: number; duration?: number | null; narration?: string | null }>,
+): PlannedLine[] {
+  return scenes
+    .slice()
+    .sort((a, b) => Number(a.sceneNumber) - Number(b.sceneNumber))
+    .map((s) => ({
+      scene: Number(s.sceneNumber),
+      duration: Number(s.duration ?? 0),
+      line: String(s.narration ?? '').trim(),
+    }));
+}
+
+/** The fingerprint of a script: every scene's number, length and exact words. A plan
+ *  that differs in any of them is a different video. */
+export function planHash(lines: PlannedLine[]): string {
+  const canonical = lines
+    .map((l) => `${Number(l.scene)}|${Number(l.duration).toFixed(3)}|${String(l.line ?? '').trim()}`)
+    .join('\n');
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+/** Why the script about to be rendered is not the one that was approved, or null when
+ *  they are identical. Names the scene and both strings — a refusal must name its cause. */
+export function approvedPlanDiffers(approved: PlannedLine[], current: PlannedLine[]): string | null {
+  if (!Array.isArray(approved) || !approved.length) return 'no approved script is stored on this video';
+  if (approved.length !== current.length) {
+    return `the approved script had ${approved.length} scenes and this video now has ${current.length}`;
+  }
+  for (let i = 0; i < approved.length; i++) {
+    const a = approved[i];
+    const c = current[i];
+    if (Number(a.scene) !== Number(c.scene)) {
+      return `scene ${a.scene} in the approved script is scene ${c.scene} now`;
+    }
+    if (Number(a.duration).toFixed(3) !== Number(c.duration).toFixed(3)) {
+      return `scene ${a.scene} was approved at ${a.duration}s and is now ${c.duration}s`;
+    }
+    if (String(a.line ?? '').trim() !== String(c.line ?? '').trim()) {
+      return `scene ${a.scene} was approved to say "${a.line}" and would now say "${c.line}"`;
+    }
+  }
+  return null;
+}
+
+/** The chat turn she reads. Built from the SAME lines array as the preview, so the
+ *  message and the script cannot drift. */
+export function previewChatMessage(input: {
+  durationSeconds: number;
+  spokenLines: PlannedLine[];
+  droppedLines: string[];
+  endFlash: EndFlashSpec | null;
+}): string {
+  const spoken = input.spokenLines.filter((l) => l.line);
+  const silent = input.spokenLines.filter((l) => !l.line).map((l) => l.scene);
+  const parts: string[] = [
+    `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press Launch.`,
+    '',
+  ];
+  for (const l of spoken) parts.push(`Scene ${l.scene}: \u201c${l.line}\u201d`);
+  for (const scene of silent) parts.push(`Scene ${scene}: (no words)`);
+  if (input.droppedLines.length) {
+    parts.push('');
+    parts.push(
+      `${input.droppedLines.length === 1 ? 'This line of yours does' : `These ${input.droppedLines.length} lines of yours do`} not fit in ${input.durationSeconds} seconds, so the video will not say ${input.droppedLines.length === 1 ? 'it' : 'them'}: ` +
+        input.droppedLines.map((d) => `\u201c${d}\u201d`).join(', ') + '.',
+    );
+  }
+  if (input.endFlash?.text) {
+    parts.push('');
+    parts.push(`The video ends with your site on screen: ${input.endFlash.text}`);
+  }
+  parts.push('');
+  parts.push('Press Launch and I will make exactly this.');
+  return parts.join('\n');
+}
+
+/** Assemble the preview from the stored plan. */
+export function buildScriptPreview(input: {
+  projectId: string;
+  durationSeconds: number;
+  spokenLines: PlannedLine[];
+  sentences: string[];
+  droppedLines: string[];
+  silentScenes?: number[];
+  endFlash: EndFlashSpec | null;
+}): ScriptPreview {
+  const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
+  const silentScenes = input.silentScenes ?? spokenLines.filter((l) => !l.line).map((l) => l.scene);
+  return {
+    projectId: input.projectId,
+    status: 'awaiting-approval',
+    durationSeconds: input.durationSeconds,
+    spokenLines,
+    lines: input.sentences.slice(),
+    droppedLines: input.droppedLines.slice(),
+    silentScenes: silentScenes.slice(),
+    endFlash: input.endFlash,
+    costUsd: 0,
+    quotaConsumed: false,
+    planHash: planHash(spokenLines),
+    chatMessage: previewChatMessage({
+      durationSeconds: input.durationSeconds,
+      spokenLines,
+      droppedLines: input.droppedLines,
+      endFlash: input.endFlash,
+    }),
+  };
+}

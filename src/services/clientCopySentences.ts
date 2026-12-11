@@ -512,10 +512,18 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
   const protectKeys = (opts.protect ?? [])
     .map((p) => sentenceKey(p))
     .filter((p) => p.length > 0);
+  // A PROTECTED LINE IS THE PROTECTED TEXT, NOT A LINE THAT MENTIONS IT (owner, Dec 11 —
+  // run 2fc964d9). The protected values are her dictated opening and her end-flash text
+  // ("EmpireLaunchAI.com"). Matching them with `includes` shielded EVERY line that
+  // happened to mention her site — including the planner's own "Want the look clean and
+  // bold? Go to Empirelaunchai.com." — from the strict pass, so a line she never wrote
+  // survived into the script she was about to approve. Protection is for the line that
+  // IS that text (allowing the surrounding punctuation the planner may add), never for a
+  // line that merely contains it.
   const isProtected = (scene: S): boolean => {
     const line = sentenceKey(scene.narration);
     if (!line) return false;
-    return protectKeys.some((p) => line.includes(p));
+    return protectKeys.some((p) => line === p || line.replace(/[^a-z0-9]+/g, '') === p.replace(/[^a-z0-9]+/g, ''));
   };
   const protectedScenes = new Set<number>();
   script.forEach((scene, i) => {
