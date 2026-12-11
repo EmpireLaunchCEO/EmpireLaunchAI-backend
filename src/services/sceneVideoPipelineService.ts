@@ -6559,6 +6559,19 @@ if (!skipGeneration) {
           matchCutJoins: joinReport ? Math.max(1, clips.length - 1) : 0,
           designedHoldWindows,
           sceneWindows: qcSceneWindows,
+          // ── THE WORDS THE VOICE WILL SAY (owner, Dec 11 — run 2fc964d9) ──────
+          // The gate used to measure only the FILE: a video that spoke "Want the look
+          // clean and bold? Go to Empirelaunchai.com." — a line the client never
+          // wrote — passed every flag it had. The script the narration was made from
+          // goes in with her own sentences, so a line that is not one of hers is
+          // refused before delivery and named in the refusal. `clientCopy.sentences`
+          // is written by the plan ONLY when her copy is the script; when it is absent
+          // the planner was entitled to write the narration and there is nothing to
+          // compare (rule 11 — never refuse a video for obeying the brief).
+          scriptNarration: complete.map((s: any) => ({ sceneNumber: Number(s.sceneNumber), narration: String(s.narration ?? '') })),
+          clientSentences: Array.isArray((pmeta as any)?.clientCopy?.sentences)
+            ? ((pmeta as any).clientCopy.sentences as string[])
+            : null,
           hooks: {
             // The ONE delivered-length fit, re-used as the length ladder's first step.
             fitLength: async (file: string, seconds: number) => {

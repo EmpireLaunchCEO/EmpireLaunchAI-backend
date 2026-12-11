@@ -39,6 +39,7 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { mediaToolTimeoutMs } from './mediaToolDeadline.js';
 import { NOT_MADE_SENTENCE, type RefusalTurn } from './videoChatTurns.js';
+import { isClientAnswerInstruction, narrationIsWholeSentences } from './clientCopySentences.js';
 
 /** The delivered length band, the retime limits and the QC thresholds are ONE set of
  *  numbers for the whole pipeline — the caller passes the ones it already owns, so a
@@ -49,6 +50,11 @@ export const QC_DEFAULT_RETIME_LIMITS = { min: 0.6, max: 1.6 };
 export const QC_BLACK_TRIM_MAX_SECONDS = 0.3;
 
 export type QcFlagName =
+  /** THE WORDS, NOT THE FILE (owner, Dec 11 — run 2fc964d9). Raised when a scene's
+   *  narration is not one of the client's own WHOLE sentences. Every other flag here
+   *  measures the finished file; a file that says a line she never wrote measured
+   *  clean on all of them, so this one reads the SCRIPT that the voice was made from. */
+  | 'narration_not_client_copy'
   | 'delivered_length_out_of_band'
   | 'fps_not_30'
   | 'frame_count_mismatch'
@@ -127,6 +133,15 @@ export interface QcGateInput {
    *  it is about to re-render. */
   sceneWindows?: Array<{ sceneNumber: number; startSec: number; endSec: number }>;
   retimeLimits?: { min: number; max: number };
+  /** THE SCRIPT THE VOICE WAS MADE FROM, scene by scene — the words that will be
+   *  spoken. A file can be clean in every measurable way and still say a sentence the
+   *  client never wrote (run 2fc964d9), so the gate reads the script too. */
+  scriptNarration?: Array<{ sceneNumber?: number; narration?: string | null }>;
+  /** The client's OWN sentences, as recorded on the project (`metadata.clientCopy.sentences`).
+   *  Absent ⇒ her copy is not the script on this video, so there is nothing to compare
+   *  against and the words check does not run (it must never refuse a video for
+   *  narration the plan was entitled to write — rule 11). */
+  clientSentences?: string[] | null;
   hooks?: QcRepairHooks;
   trace: (message: string) => void;
 }
@@ -140,6 +155,9 @@ export interface QcGateResult {
   steps: QcRepairStep[];
   /** The flags still standing when the ladder ran out. */
   unresolved: QcFlagName[];
+  /** THE WORDS CHECK — what the script says and whose lines they are. Carried on the
+   *  verdict so the Operations card and the refusal name the offending line. */
+  words: NarrationCopyCheck;
   /** The one question she gets when the video does not ship (null when it does). */
   refusal: RefusalTurn | null;
   /** Rule 16: a video we failed to make costs her nothing. The caller MUST honour it. */
@@ -672,7 +690,66 @@ function sceneAtTime(input: QcGateInput, atSec: number, duration: number): numbe
   return hit?.sceneNumber ?? windows[windows.length - 1].sceneNumber;
 }
 
+// ─────────────────────── the words: whose lines are these? ──────────────────────
+
+export interface NarrationCopyCheck {
+  /** True when every spoken line is one of the client's whole sentences. */
+  ok: boolean;
+  /** True when the check could actually run — her own copy was recorded on the
+   *  project. A check with nothing to compare against refuses nothing. */
+  checked: boolean;
+  /** The lines that are NOT hers, with the reason, so the refusal can name them. */
+  offending: Array<{ sceneNumber: number; narration: string; why: string }>;
+  /** Scenes that say nothing. A scene speaks one of hers or nothing at all — silence
+   *  is allowed, and is never a reason to refuse a video. */
+  silent: number[];
+}
+
+/** THE WORDS CHECK (owner, Dec 11 — run 2fc964d9).
+ *
+ *  "the check before video goes to production is supposed to check over everything"
+ *
+ *  That run's script said "Want the look clean and bold? Go to Empirelaunchai.com."
+ *  and "If you're comparing options, pick The IAre you sick and tired of paying for."
+ *  — two lines the client never wrote — and the gate before delivery passed the file
+ *  cleanly, because every flag it raised measured the FILE (length, fps, black, freeze,
+ *  silence, cuts). Nothing asked whose words the voice was saying.
+ *
+ *  This asks. A scene's line must be made of the client's own WHOLE sentences, verbatim
+ *  after folding case/punctuation; a fragment of one of her sentences, a weld of our
+ *  words onto half of hers, a paraphrase, and one of her chat ANSWERS ("The second
+ *  one", "Black is fine") are all refused. Pure, deterministic, free — no model call.
+ *
+ *  A scene that says nothing is fine: one of hers or nothing is the rule, and silence
+ *  is not putting words in her mouth. */
+export function checkNarrationIsClientCopy(
+  script: Array<{ sceneNumber?: number; narration?: string | null }> | null | undefined,
+  clientSentences: string[] | null | undefined,
+): NarrationCopyCheck {
+  const sentences = (clientSentences || []).map((s) => String(s ?? '')).filter((s) => s.trim().length > 0);
+  const lines = Array.isArray(script) ? script : [];
+  const silent: number[] = [];
+  const offending: Array<{ sceneNumber: number; narration: string; why: string }> = [];
+  // HER COPY IS NOT THE SCRIPT ON THIS VIDEO ⇒ nothing to compare, so nothing is
+  // refused. The planner is entitled to write narration when her brief was an idea
+  // rather than copy, and a gate that refuses that is worse than no gate (rule 11).
+  if (!sentences.length) return { ok: true, checked: false, offending, silent };
+  if (!lines.length) return { ok: true, checked: false, offending, silent };
+  lines.forEach((scene, i) => {
+    const sceneNumber = Number(scene?.sceneNumber ?? i + 1);
+    const narration = String(scene?.narration ?? '').trim();
+    if (!narration) { silent.push(sceneNumber); return; }
+    if (narrationIsWholeSentences(narration, sentences)) return;
+    const why = isClientAnswerInstruction(narration)
+      ? 'that is an answer she gave us, not a line she wrote'
+      : 'that is not one of her whole sentences';
+    offending.push({ sceneNumber, narration, why });
+  });
+  return { ok: offending.length === 0, checked: true, offending, silent };
+}
+
 const FLAG_ORDER: QcFlagName[] = [
+  'narration_not_client_copy',
   'delivered_length_out_of_band',
   'fps_not_30',
   'frame_count_mismatch',
@@ -695,6 +772,22 @@ export async function runRenderQcGate(input: QcGateInput): Promise<QcGateResult>
   const work = input.workDir || path.join(process.cwd(), 'temp', 'qc-gate');
   try { fs.mkdirSync(work, { recursive: true }); } catch { /* best-effort */ }
 
+  // ── THE WORDS COME FIRST (owner, Dec 11) ────────────────────────────────────
+  // Before a single frame is measured: is every line the voice will say one of the
+  // client's own whole sentences? There is no repair for this one — re-cutting the
+  // file cannot un-say a sentence she never wrote, and re-voicing the same line
+  // would only say it again — so a bad script stops the video here, before any
+  // measurement work, and nothing ships.
+  const words = checkNarrationIsClientCopy(input.scriptNarration, input.clientSentences);
+  if (words.checked) {
+    trace(`qc_words lines=${(input.scriptNarration || []).filter((s) => String(s?.narration ?? '').trim()).length} offending=${words.offending.length} silent=[${words.silent.join(',')}]`);
+    for (const off of words.offending) {
+      trace(`qc_flag name=narration_not_client_copy scene=${off.sceneNumber} line="${off.narration}" why=${off.why}`);
+    }
+  } else {
+    trace('qc_words skipped=her copy is not recorded on this project, so there is nothing to compare the script against');
+  }
+
   const measureOpts = {
     allowSilent: !input.voiceChosen,
     cutAllowance: Math.max(1, Number(input.matchCutJoins ?? 0)),
@@ -715,7 +808,9 @@ export async function runRenderQcGate(input: QcGateInput): Promise<QcGateResult>
   const exhausted = new Set<QcFlagName>();
   let guard = 0;
 
-  while (!report.ok && guard < 12) {
+  // A script that says the wrong words is not repairable by touching the file, so the
+  // ladder does not run at all: no encode is spent on a video that cannot ship.
+  while (words.ok && !report.ok && guard < 12) {
     guard += 1;
     const open = report.flags.filter((f) => !exhausted.has(f));
     if (!open.length) break;
@@ -755,6 +850,21 @@ export async function runRenderQcGate(input: QcGateInput): Promise<QcGateResult>
     if (!progressed) break;
   }
 
+  // THE WORDS ARE PART OF THE VERDICT, NOT A REPORT BESIDE IT. The repair loop
+  // re-measures the FILE and a re-measure can never see this flag, so it is merged
+  // back into the report here — otherwise a black-frame repair would silently clear a
+  // script that says a line she never wrote.
+  if (!words.ok) {
+    if (!report.flags.includes('narration_not_client_copy')) report.flags.unshift('narration_not_client_copy');
+    report.ok = false;
+    report.measured.narration_not_client_copy = words.offending
+      .map((o) => `scene ${o.sceneNumber}: "${o.narration}"`)
+      .join(' | ');
+    for (const off of words.offending) {
+      report.details.push(`scene ${off.sceneNumber} says a line she did not write: "${off.narration}" (${off.why})`);
+    }
+  }
+
   const delivered = report.ok;
   trace(`qc_delivered clean=${delivered ? 'yes' : 'no'} flags=${report.flags.join('|') || 'none'} repairs=${steps.filter((s) => s.outcome === 'cleared').length}`);
 
@@ -764,7 +874,8 @@ export async function runRenderQcGate(input: QcGateInput): Promise<QcGateResult>
     report,
     steps,
     unresolved: [...report.flags],
-    refusal: delivered ? null : qcRefusalTurn(report.flags, steps),
+    words,
+    refusal: delivered ? null : qcRefusalTurn(report.flags, steps, undefined, { offendingLines: words.offending.map((o) => o.narration) }),
     releaseQuota: !delivered,
     summary: buildSummary(raised, steps, report.flags),
   };
@@ -777,11 +888,20 @@ export function qcDeliveryDecision(result: QcGateResult): {
   releaseQuota: boolean;
   refusal: RefusalTurn | null;
 } {
-  return { deliver: result.delivered === true, releaseQuota: result.delivered !== true, refusal: result.delivered ? null : (result.refusal || qcRefusalTurn(result.report.flags, result.steps)) };
+  return {
+    deliver: result.delivered === true,
+    releaseQuota: result.delivered !== true,
+    refusal: result.delivered
+      ? null
+      : (result.refusal || qcRefusalTurn(result.report.flags, result.steps, undefined, {
+          offendingLines: (result.words?.offending || []).map((o) => o.narration),
+        })),
+  };
 }
 
 function flagValue(flag: QcFlagName, report: DeliveredQcReport): string {
   switch (flag) {
+    case 'narration_not_client_copy': return report.measured.narration_not_client_copy || 'offending line';
     case 'delivered_length_out_of_band': return `${report.duration}s`;
     case 'fps_not_30': return String(report.fps);
     case 'frame_count_mismatch': return String(report.frames);
@@ -797,6 +917,7 @@ function flagValue(flag: QcFlagName, report: DeliveredQcReport): string {
 
 function limitFor(flag: QcFlagName, opts: { band?: { min: number; max: number }; cutAllowance: number }): string {
   switch (flag) {
+    case 'narration_not_client_copy': return 'only her own whole sentences';
     case 'delivered_length_out_of_band': return opts.band ? `${opts.band.min}-${opts.band.max}s` : 'band';
     case 'fps_not_30': return '30';
     case 'black_frame_detected':
@@ -825,6 +946,7 @@ function buildSummary(raised: QcFlagName[], steps: QcRepairStep[], unresolved: Q
 /** WHAT IS WRONG, IN HER WORDS — and one question she can answer. Never a money word
  *  (rule 19), never "please try again". */
 const FLAG_ISSUES: Partial<Record<QcFlagName, string>> = {
+  narration_not_client_copy: 'the video was going to say something you did not write',
   delivered_length_out_of_band: 'the video came out a different length from the one you picked',
   fps_not_30: 'the frames were uneven',
   frame_count_mismatch: 'the frames were uneven',
@@ -851,15 +973,30 @@ export function qcIssueSentences(flags: QcFlagName[]): string[] {
  *  scene from still and it did not clear" — internal pipeline jargon, in her chat, about
  *  her video. She gets what happened to her video and what she can choose, and nothing
  *  about how the machine works. Never a money word (rule 19). */
-export function qcRefusalTurn(flags: QcFlagName[], steps: QcRepairStep[] = [], at?: string): RefusalTurn {
+export function qcRefusalTurn(
+  flags: QcFlagName[],
+  steps: QcRepairStep[] = [],
+  at?: string,
+  opts: { offendingLines?: string[] } = {},
+): RefusalTurn {
   const issues = qcIssueSentences(flags);
-  const issue = issues.length ? issues.join(', and ') : 'the finished video did not pass its check';
+  // THE OFFENDING LINE IS NAMED (owner, Dec 11): "the video was going to say something
+  // you did not write" is a claim she cannot check. Her line, in quotes, is one she can.
+  const lines = (opts.offendingLines || []).map((l) => String(l ?? '').trim()).filter(Boolean);
+  const named = lines.map((l) => `\u201c${l.replace(/[.\s]+$/, '')}\u201d`).join(', ');
+  const issue = [issues.length ? issues.join(', and ') : 'the finished video did not pass its check', named ? `: ${named}` : ''].join('').trim();
+  const issueSentence = `${issue.replace(/\.+$/, '')}.`;
   const question = 'Should I make it again from the same brief, or change the length or the voice first?';
   const options = ['Make it again from the same brief', 'Change the length', 'Change the voice'];
+  // A video that says the wrong words was not fixed here and never could be by cutting
+  // the file, so it does not get the "I tried to fix it" line — it gets the rule.
+  const whatIDid = flags.includes('narration_not_client_copy')
+    ? 'I will only ever say the words you wrote, so I stopped it rather than put a line of my own in your video.'
+    : 'I tried to fix it here first, but it still did not come out clean.';
   const content = [
-    `${issue.charAt(0).toUpperCase()}${issue.slice(1)}.`,
+    `${issueSentence.charAt(0).toUpperCase()}${issueSentence.slice(1)}`,
     NOT_MADE_SENTENCE,
-    'I tried to fix it here first, but it still did not come out clean.',
+    whatIDid,
     question,
   ].filter(Boolean).join(' ');
   return {
