@@ -11,7 +11,7 @@ import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulle
 // HER COPY IS SPOKEN IN WHOLE SENTENCES (owner, Dec 11 — run e23c62c9): the inventory
 // cut her sentences in half at commas and at 100 characters, and the planner spoke the
 // halves as whole lines. See clientCopySentences.ts.
-import { enforceWholeClientSentences, extractClientCopySentences, isFormatAskText, isFragmentOfClientSentence, narrationSpeaksSentence, sentenceKey, splitClientSentences } from './clientCopySentences.js';
+import { enforceWholeClientSentences, extractClientCopySentences, isClientAnswerInstruction, isFormatAskText, isFragmentOfClientSentence, narrationIsWholeSentences, narrationSpeaksSentence, sentenceKey, splitClientSentences, stripWeldPrefix } from './clientCopySentences.js';
 import {
   veoVideoService,
   VEO_PROVIDER_TAG,
@@ -1439,12 +1439,20 @@ function parseNarrationRole(s: any): 'avatar-dialogue' | 'narrator' | undefined 
  *  delivered video. Pure; used by the planning gate and by the $0 fixture. */
 export function planScenesMissingCopy(
   script: SceneScript[],
-  opts: { requireNarration: boolean },
+  opts: {
+    requireNarration: boolean;
+    /** Scenes left silent ON PURPOSE because none of the client's whole sentences
+     *  fitted them (owner, Dec 11 — run 2fc964d9). A scene that says nothing because
+     *  the client's own copy ran out is not a copy gap: refusing the video for
+     *  obeying her brief would be worse than no gate at all. */
+    allowSilent?: number[] | null;
+  },
 ): { missingNarration: number[]; missingVisual: number[] } {
   const missingNarration: number[] = [];
   const missingVisual: number[] = [];
+  const silent = new Set(opts.allowSilent ?? []);
   for (const s of script) {
-    if (opts.requireNarration && !String(s.narration ?? '').trim()) missingNarration.push(s.sceneNumber);
+    if (opts.requireNarration && !String(s.narration ?? '').trim() && !silent.has(s.sceneNumber)) missingNarration.push(s.sceneNumber);
     if (!String(s.visualPrompt ?? '').trim()) missingVisual.push(s.sceneNumber);
   }
   return { missingNarration, missingVisual };
@@ -2703,7 +2711,9 @@ const PRICE_RE = /\$\s?\d+(?:[.,]\d+)?/g;
 const PCT_OFF_RE = /\b\d{1,3}\s?%\s?off\b/gi;
 /** Normalize an inventory candidate for dedupe + comparison (fold curly quotes). */
 function normalizeComponent(raw: string): string {
-  return String(raw || '').replace(/\u2019/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\s+/g, ' ').trim();
+  // A stray capital "I" welded to her first word ("IAre you sick…") is not a word she
+  // said and must never reach the planner as copy (owner, Dec 11 — run 2fc964d9).
+  return stripWeldPrefix(String(raw || '').replace(/\u2019/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\s+/g, ' ').trim());
 }
 /** Dedupe key: case- and punctuation-insensitive, so "Teal palette." and
  *  "teal palette" are one statement. */
@@ -2771,7 +2781,7 @@ export function clientCopySentencesFor(input: {
 }): string[] {
   const raw = extractClientCopySentences(
     { brief: input.brief ?? input.cleanBrief ?? '', conversation: input.conversation ?? [] },
-    { isResidue: (s) => isChatResidueText(s) || isInternalTalkPoint(s) },
+    { isResidue: (s) => isChatResidueText(s) || isInternalTalkPoint(s) || isClientAnswerInstruction(s) },
   );
   // A WELD IS NOT A SENTENCE: when one candidate only restates another
   // ("EmpireLaunchAi — the This platform is a must have cor content creation." beside
@@ -5021,7 +5031,13 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // of halving it. A plan that already speaks whole sentences comes back untouched;
     // a dictated opening / end-flash line is never rewritten. Zero LLM, zero paid calls.
     let clientCopySentences: string[] = [];
-    let clientCopy: { spoken: string[]; dropped: string[]; rewrittenScenes: number[]; unassignedScenes: number[] } | null = null;
+    let clientCopy: { spoken: string[]; dropped: string[]; rewrittenScenes: number[]; unassignedScenes: number[]; silentScenes: number[] } | null = null;
+    // TRUE once the pass above has established that THIS plan speaks her copy. From
+    // then on the Faceless script may only ever say her whole sentences: a scene
+    // speaks one of hers or nothing (owner, Dec 11 — run 2fc964d9).
+    let clientCopyIsHerScript = false;
+    let clientCopySilentScenes: number[] = [];
+    let clientCopyRemovedLines: Array<{ scene: number; narration: string }> = [];
     if (!input.script && !input.narrationScript) {
       clientCopySentences = clientCopySentencesFor({ cleanBrief: cleanIdea, conversation: input.conversation });
       if (clientCopySentences.length) {
@@ -5042,11 +5058,13 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
           trace(`client_copy_unassigned project=${projectId} scenes=[${whole.unassignedScenes.join(',')}] — nothing of hers fitted, the plan's own line stands`);
         }
         if (whole.triggered) {
+          clientCopyIsHerScript = true;
           clientCopy = {
             spoken: whole.spoken,
             dropped: whole.dropped,
             rewrittenScenes: whole.changedScenes,
             unassignedScenes: whole.unassignedScenes,
+            silentScenes: whole.silentScenes,
           };
         }
       }
@@ -5504,6 +5522,37 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     for (const s of singleFrameMeta.scenes) {
       if (s.collapsed) trace(`scene_one_moment project=${projectId} scene=${s.sceneNumber} dropped=${s.droppedBeats.length} why=${s.reasons.join('; ')}`);
     }
+    // ── A SCENE SPEAKS ONE OF HER SENTENCES OR NOTHING (owner, Dec 11 — run 2fc964d9) ──
+    // That run's record said "3 sentences of hers are spoken" while the script the
+    // renderer was handed said the PLANNER'S OWN copy in scenes 2 and 3 — "Want the
+    // look clean and bold? Go to Empirelaunchai.com." and "If you're comparing
+    // options, pick The IAre you sick and tired of paying for." — a line that welds
+    // the planner's words onto half of hers. The earlier pass only fixed the scenes it
+    // could map and left the rest alone. This pass runs on the FINAL plan, after every
+    // sanitiser and after the component ladder, and it is absolute: a scene's line is
+    // one or more WHOLE sentences of hers, or it says nothing at all. Every line it
+    // takes out is named, and every scene left silent is named, so the record can
+    // never contradict the file. Zero LLM, zero paid calls.
+    const applyClientCopyOnly = (where: string): void => {
+      if (!clientCopyIsHerScript || !clientCopySentences.length) return;
+      const strict = enforceWholeClientSentences(planned, clientCopySentences, {
+        protect: [requested.dictatedOpening, requested.endFlash?.text],
+        strict: true,
+      });
+      if (strict.changedScenes.length) {
+        planned.splice(0, planned.length, ...strict.script);
+        trace(`client_copy_only project=${projectId} at=${where} scenes=[${strict.changedScenes.join(',')}] spoken=[${strict.spoken.join(' | ')}]`);
+      }
+      if (strict.removedLines.length) {
+        clientCopyRemovedLines = strict.removedLines;
+        trace(`client_copy_invented_removed project=${projectId} at=${where} lines=[${strict.removedLines.map((r) => `scene ${r.scene}: ${r.narration}`).join(' | ')}] — the planner's own copy is never spoken beside her sentences`);
+      }
+      clientCopySilentScenes = strict.silentScenes;
+      if (strict.silentScenes.length) {
+        trace(`client_copy_silent project=${projectId} at=${where} scenes=[${strict.silentScenes.join(',')}] — nothing of hers fits these scenes, so they say nothing rather than speaking a line she did not write`);
+      }
+    };
+    applyClientCopyOnly('pre-qc');
     // Re-run QC against the FINAL sanitized plan so the persisted audit reflects
     // what is actually stored (narration carries the benefits; visuals carry none).
     qc = runPlanQC(planned, inventory, componentAssignments);
@@ -5590,8 +5639,12 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // nothing to show, is not a plan: it is REFUSED here, at $0, instead of being
     // padded with filler and delivered. Runs on the plan that is actually
     // persisted, after every sanitiser, so nothing can slip past it.
+    // RE-ASSERTED ON THE PLAN THAT IS ACTUALLY PERSISTED: the component ladder above can
+    // place an item by decision, and an item is not one of her sentences. Nothing the
+    // ladder writes may become a spoken line of hers (owner, Dec 11 — run 2fc964d9).
+    applyClientCopyOnly('post-repair');
     if (plannerOutcome.source === 'planner') {
-      const copyGaps = planScenesMissingCopy(planned, { requireNarration: (input.voice ?? '') !== 'none' });
+      const copyGaps = planScenesMissingCopy(planned, { requireNarration: (input.voice ?? '') !== 'none', allowSilent: clientCopySilentScenes });
       if (copyGaps.missingNarration.length || copyGaps.missingVisual.length) {
         const parts: string[] = [];
         if (copyGaps.missingNarration.length) parts.push(`scenes ${copyGaps.missingNarration.join(', ')} came back with nothing to say`);
@@ -5636,12 +5689,20 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       ? (() => {
           const spoken = clientCopySentences.filter((s) => planned.some((sc) => narrationSpeaksSentence(sc.narration, s)));
           const dropped = clientCopySentences.filter((s) => !spoken.some((sp) => sentenceKey(sp) === sentenceKey(s)));
+          // WHAT THE FILE WILL SAY, read back off the plan that is being persisted —
+          // not off what the pass intended. Every non-empty line is one or more of her
+          // sentences, and every scene that says nothing is named (owner, Dec 11).
+          const lines = planned.map((sc) => ({ scene: sc.sceneNumber, narration: String(sc.narration ?? '').trim() }));
+          const notHers = lines.filter((l) => l.narration && !narrationIsWholeSentences(l.narration, clientCopySentences));
           return {
             sentences: clientCopySentences,
             spoken,
             dropped,
             rewrittenScenes: clientCopy!.rewrittenScenes,
             unassignedScenes: clientCopy!.unassignedScenes,
+            silentScenes: clientCopySilentScenes,
+            removedLines: clientCopyRemovedLines.length ? clientCopyRemovedLines : undefined,
+            notHers: notHers.length ? notHers : undefined,
           };
         })()
       : null;

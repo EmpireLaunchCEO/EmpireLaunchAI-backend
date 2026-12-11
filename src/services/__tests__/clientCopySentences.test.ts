@@ -83,7 +83,7 @@ const HER_SENTENCES = clientCopySentencesFor({ cleanBrief: HER_BRIEF, conversati
 
 test('her copy is read as whole sentences, in her order — never as comma-cut halves', () => {
   assert.deepEqual(HER_SENTENCES, [
-    'IAre you sick and tired of paying for credits to get 1 thing done?',
+    'Are you sick and tired of paying for credits to get 1 thing done?',
     'Spending hundreds to accomplish tasks.',
     'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.',
     'Stop wasting hours doing it all!',
@@ -115,7 +115,7 @@ test('a component is never a fragment of one of her sentences', () => {
   }
   // The whole sentences are what the planner is handed instead.
   assert.ok(inventory.includes('Save time and money, get more done without doing a lot!'));
-  assert.ok(inventory.includes('IAre you sick and tired of paying for credits to get 1 thing done?'));
+  assert.ok(inventory.includes('Are you sick and tired of paying for credits to get 1 thing done?'));
   // Two chat turns can no longer be welded into one fake "sentence".
   assert.equal(inventory.some((c) => /No captions except/i.test(c) && /TikTok/i.test(c)), false);
 });

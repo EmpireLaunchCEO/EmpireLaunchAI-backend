@@ -58,6 +58,64 @@ export function isFormatAskText(raw: unknown): boolean {
   return !!t && FORMAT_ASK_RE.test(t);
 }
 
+/** HER FIRST SENTENCE NEVER STARTS WITH A STRAY "I" (owner, Dec 11 — run 2fc964d9).
+ *  The stored brief begins `"IAre you sick and tired of paying…"`. There is no English
+ *  word "IAre": a capital `I` glued to a following capital letter is ours, not hers,
+ *  and "I are you sick" must never be spoken. The weld is stripped before the text
+ *  becomes copy — and before it is compared, so a stored plan that still carries the
+ *  weld still matches her sentence. Pure. */
+export function stripWeldPrefix(raw: unknown): string {
+  return String(raw ?? '').replace(/^I(?=[A-Z])/, '');
+}
+
+/** AN ANSWER TO OUR QUESTION IS AN INSTRUCTION, NEVER COPY (owner, Dec 11 — run
+ *  2fc964d9). Her chat turns in that run were "The second one", "TikTok" and "Black
+ *  is fine" — answers to questions WE asked. The copy list carried them as sentences
+ *  9 and 10 of her brief, so they were scheduled as ad copy, and their presence at the
+ *  end of the list defeated the closing-CTA reservation (her "Joint today- go to
+ *  EmpireLaunchAI.com" was then dropped). An option pick, a bare token, or a sentence
+ *  made only of colours and answer filler is a SELECTION, and a selection is the
+ *  contract for the video — never a line to say. Pure. */
+const OPTION_PICK_RE = new RegExp(
+  '^(?:(?:the|option|number|choice)\\s+)?' +
+    '(?:first|second|third|fourth|fifth|sixth|last|1st|2nd|3rd|4th|5th|6th|[1-5]|[a-e])' +
+    '(?:\\s+(?:one|option|choice|style|look|design|version|please|for\\s+me))?$',
+  'i',
+);
+
+/** The words an ANSWER is made of: nothing that could carry a claim. */
+const ANSWER_FILLER_WORDS = new Set([
+  'a', 'an', 'the', 'is', 'are', 'was', 'be', 'yes', 'no', 'yep', 'nope', 'sure', 'ok',
+  'okay', 'fine', 'good', 'great', 'perfect', 'nice', 'works', 'work', 'please', 'thanks',
+  'thank', 'you', 'that', 'this', 'it', 'its', "it's", 'one', 'and', 'but', 'or', 'too',
+  'as', 'well', 'sounds', 'sound', 'let', 'lets', "let's", 'use', 'using', 'go', 'with',
+  'for', 'me', 'my', 'i', 'we', 'our', 'your', 'both', 'either', 'instead', 'prefer',
+  'like', 'want', 'then', 'also', 'do', 'does', 'make', 'style', 'look', 'design',
+  'version', 'option', 'choice', 'number', 'first', 'second', 'third', 'last', 'default',
+]);
+
+/** Colour names — a colour choice is a style instruction (it already has its own home
+ *  in buildStyleGuidance), never a spoken line. */
+const COLOUR_WORDS = new Set([
+  'black', 'white', 'gray', 'grey', 'charcoal', 'navy', 'blue', 'red', 'green', 'teal',
+  'purple', 'pink', 'orange', 'yellow', 'gold', 'golden', 'beige', 'cream', 'silver',
+  'brown', 'maroon', 'dark', 'light', 'bright', 'pastel', 'neon', 'bold', 'subtle',
+]);
+
+/** TRUE when this text is an ANSWER to a question we asked — an option pick, a bare
+ *  token, or a colour/filler-only sentence. Such a turn is an instruction about the
+ *  video and may never be spoken. Pure. */
+export function isClientAnswerInstruction(raw: unknown): boolean {
+  const key = sentenceKey(raw);
+  if (!key) return false;
+  // A bare token ("TikTok", "B") is a selection, not a sentence.
+  if (!key.includes(' ')) return true;
+  if (OPTION_PICK_RE.test(key)) return true;
+  const words = key.split(' ').filter(Boolean);
+  if (words.every((w) => ANSWER_FILLER_WORDS.has(w) || COLOUR_WORDS.has(w))) return true;
+  return false;
+}
+
 /** The shortest phrase that counts as "half of her sentence" rather than a
  *  canonical token she named (a platform, a price, a one-word colour). */
 const FRAGMENT_MIN_WORDS = 3;
@@ -72,7 +130,9 @@ export function splitClientSentences(text: unknown): string[] {
   const out: string[] = [];
   let start = 0;
   const flush = (end: number): void => {
-    const s = src.slice(start, end).replace(/\s+/g, ' ').trim();
+    // The stray "I" welded to her first word is stripped here, at the one place a
+    // sentence is born, so every consumer reads the same sentence (owner, Dec 11).
+    const s = stripWeldPrefix(src.slice(start, end).replace(/\s+/g, ' ').trim());
     if (s) out.push(s);
     start = end;
   };
@@ -104,7 +164,7 @@ export function splitClientSentences(text: unknown): string[] {
  *  runs of whitespace folded away — so "Save time and money." and
  *  "save time and money" are the same sentence. */
 export function sentenceKey(raw: unknown): string {
-  return String(raw ?? '')
+  return stripWeldPrefix(String(raw ?? ''))
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
@@ -145,6 +205,9 @@ export function extractClientCopySentences(
       if (!key || seen.has(key)) continue;
       if (sentenceWordCount(sentence) < minWords) continue;
       if (isFormatAskText(sentence)) continue;
+      // AN ANSWER IS AN INSTRUCTION, NEVER COPY (owner, Dec 11 — run 2fc964d9):
+      // "The second one", "TikTok", "Black is fine" are selections, not lines.
+      if (isClientAnswerInstruction(sentence)) continue;
       if (opts.isResidue?.(sentence)) continue;
       seen.add(key);
       out.push(sentence);
@@ -265,15 +328,28 @@ export function isClientCtaSentence(sentence: unknown, identity: string[] = []):
  *  Her identity (their site, the business name inside it) is read from her own
  *  words; a caller may hand in extra tokens. The CTA is only ever the LAST sentence
  *  she wrote, or a run of qualifying sentences at the end — her copy is never
- *  reordered to make a CTA out of a middle sentence. Pure. */
-export function closingCtaIndex(sentences: string[], identity: string[] = []): number | undefined {
+ *  reordered to make a CTA out of a middle sentence. Pure.
+ *
+ *  THE RESERVATION SURVIVES JUNK IT CANNOT CLASSIFY (owner, Dec 11 — run 2fc964d9):
+ *  that row's copy ended with "The second one" and "Black is fine", so no CTA was
+ *  found at the end and the reservation silently did nothing — her closing line was
+ *  then dropped. A trailing ANSWER (a selection, not copy — see
+ *  isClientAnswerInstruction) no longer counts as "her copy continues after the CTA",
+ *  so the reservation still finds her closing line. A trailing sentence that IS her
+ *  copy still defeats it, because promoting a middle sentence would reorder her words. */
+export function closingCtaIndex(
+  sentences: string[],
+  identity: string[] = [],
+  opts: { isJunk?: (sentence: string) => boolean } = {},
+): number | undefined {
   const clean = sentences.filter((s) => sentenceKey(s).length > 0);
   if (!clean.length) return undefined;
   const tokens = [...identity, ...extractClientIdentity(clean.join(' '))];
+  const isJunk = opts.isJunk ?? isClientAnswerInstruction;
   for (let i = clean.length - 1; i >= 0; i--) {
     if (!isClientCtaSentence(clean[i], tokens)) continue;
-    // Everything after it must also qualify, or reserving it would move her copy.
-    const tailAllQualify = clean.slice(i + 1).every((s) => isClientCtaSentence(s, tokens));
+    // Everything after it must also qualify, or be junk that is not her copy at all.
+    const tailAllQualify = clean.slice(i + 1).every((s) => isClientCtaSentence(s, tokens) || isJunk(s));
     return tailAllQualify ? i : undefined;
   }
   return undefined;
@@ -389,6 +465,12 @@ export interface WholeSentenceResult<S> {
   dropped: string[];
   /** 1-based scene numbers left exactly as they were because nothing fit them. */
   unassignedScenes: number[];
+  /** 1-based scene numbers that speak NOTHING because none of her whole sentences
+   *  fitted them (strict mode only — a scene speaks one of hers or nothing). */
+  silentScenes: number[];
+  /** Lines the strict pass took OUT of a scene because they were not hers — the
+   *  planner's own copy that used to be spoken beside her sentences. */
+  removedLines: Array<{ scene: number; narration: string }>;
   /** Her opening sentence and her closing CTA — given their room FIRST, so they can
    *  never be in `dropped` (owner, Dec 11). `cta` is absent when her copy has none. */
   reserved: { opening?: string; cta?: string };
@@ -400,12 +482,22 @@ export interface WholeSentenceResult<S> {
  *  paraphrase welded to a CTA ("…plus Go to…"), is replaced by the whole sentence(s)
  *  it came from. Sentences that do not fit are dropped whole and returned in
  *  `dropped`, so the caller can record and name them. Protected lines (a dictated
- *  opening, the end-flash line) are never touched. Pure + idempotent. */
+ *  opening, the end-flash line) are never touched. Pure + idempotent.
+ *
+ *  STRICT MODE — A SCENE SPEAKS ONE OF HERS OR NOTHING (owner, Dec 11 — run 2fc964d9).
+ *  That run's plan kept the PLANNER'S OWN LINES in scenes 2 and 3 ("Want the look
+ *  clean and bold? Go to Empirelaunchai.com." / "If you're comparing options, pick
+ *  The IAre you sick and tired of paying for.") while the record claimed only her
+ *  sentences were spoken. In strict mode a scene that nothing of hers fits is left
+ *  with NO line at all (and is named in `silentScenes`) instead of keeping the
+ *  planner's copy, and a line that was not hers is named in `removedLines`. The
+ *  planner never supplies narration on the Faceless path. */
 export function enforceWholeClientSentences<S extends { narration?: string | null; duration?: number; sceneNumber?: number }>(
   script: S[],
   sentences: string[],
-  opts: { wordsPerSec?: number; protect?: Array<string | null | undefined>; identity?: string[] } = {},
+  opts: { wordsPerSec?: number; protect?: Array<string | null | undefined>; identity?: string[]; strict?: boolean } = {},
 ): WholeSentenceResult<S> {
+  const strict = opts.strict === true;
   const clean = sentences.filter((s) => sentenceKey(s).length > 0);
   /** What the plan actually says, read back off it: every sentence of hers is either
    *  spoken or dropped, never both and never neither. */
@@ -415,7 +507,7 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     return { spoken, dropped };
   };
   if (!Array.isArray(script) || !script.length || !clean.length) {
-    return { script, triggered: false, changedScenes: [], spoken: [], dropped: [], unassignedScenes: [], reserved: {} };
+    return { script, triggered: false, changedScenes: [], spoken: [], dropped: [], unassignedScenes: [], silentScenes: [], removedLines: [], reserved: {} };
   }
   const protectKeys = (opts.protect ?? [])
     .map((p) => sentenceKey(p))
@@ -430,12 +522,14 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     if (isProtected(scene)) protectedScenes.add(i);
   });
   // Is this plan speaking HER copy at all? If not, the planner wrote its own copy
-  // and there is nothing of hers to make whole.
+  // and there is nothing of hers to make whole. In STRICT mode there is no such
+  // escape: the caller has already established that her copy is the script, so a
+  // scene that speaks something else speaks nothing.
   const derived = script.some(
     (scene, i) => !protectedScenes.has(i) && overlapClientSentences(scene.narration, clean).length > 0,
   );
-  if (!derived) {
-    return { script, triggered: false, changedScenes: [], ...report(script), unassignedScenes: [], reserved: {} };
+  if (!derived && !strict) {
+    return { script, triggered: false, changedScenes: [], ...report(script), unassignedScenes: [], silentScenes: [], removedLines: [], reserved: {} };
   }
   const slots = script.filter((_, i) => !protectedScenes.has(i));
   const fit = fitClientSentencesToScenes(
@@ -446,28 +540,54 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
   // A scene that would be left with nothing to say keeps its original line rather
   // than creating a copy gap; if a later sentence still fits it, that sentence is
   // used instead (it can only help — the fit above already placed everything that
-  // fitted in her order).
+  // fitted in her order). IN STRICT MODE THERE IS NO "KEEPS ITS ORIGINAL LINE":
+  // that is exactly how the planner's invented lines survived into scenes 2 and 3
+  // of run 2fc964d9 while the record claimed only her sentences were spoken.
   const placed = new Set(fit.spoken.map(sentenceKey));
   const unassignedScenes: number[] = [];
+  const silentScenes: number[] = [];
+  const removedLines: Array<{ scene: number; narration: string }> = [];
+  /** A line the plan was going to say that is NOT whole sentences of hers — the
+   *  planner's own copy, or a weld of it onto half of hers. Named, never lost silently. */
+  const noteRemoved = (sceneNumber: number, had: string): void => {
+    if (had && !narrationIsWholeSentences(had, clean)) removedLines.push({ scene: sceneNumber, narration: had });
+  };
   const next = script.map((scene, i) => {
     if (protectedScenes.has(i)) return scene;
+    const sceneNumber = scene.sceneNumber ?? i + 1;
+    const had = String(scene.narration ?? '').trim();
     const slotIndex = slots.indexOf(scene);
     const lines = fit.byScene[slotIndex] ?? [];
     if (!lines.length) {
       const room = Math.max(0, Math.floor((Number(scene.duration) || 0) * (opts.wordsPerSec ?? 3)));
       const rescue = clean.find((s) => !placed.has(sentenceKey(s)) && sentenceWordCount(s) <= room);
       if (!rescue) {
-        unassignedScenes.push(scene.sceneNumber ?? i + 1);
+        if (strict) {
+          // ONE OF HERS OR NOTHING: the scene keeps its picture and its length and
+          // says nothing at all. The line it would have spoken is named, not lost
+          // silently — it is the planner's own copy.
+          silentScenes.push(sceneNumber);
+          noteRemoved(sceneNumber, had);
+          return had ? { ...scene, narration: '' } : scene;
+        }
+        unassignedScenes.push(sceneNumber);
         return scene;
       }
       placed.add(sentenceKey(rescue));
       const droppedIndex = fit.dropped.findIndex((d) => sentenceKey(d) === sentenceKey(rescue));
       if (droppedIndex !== -1) fit.dropped.splice(droppedIndex, 1);
       fit.spoken.push(rescue);
+      noteRemoved(sceneNumber, had);
       return { ...scene, narration: rescue };
     }
     const narration = lines.join(' ');
-    return sentenceKey(narration) === sentenceKey(scene.narration) ? scene : { ...scene, narration };
+    // The TEXT is compared, not just the folded key: a line that carries the stray
+    // welded "I" ("IAre you sick and tired of paying…") folds to the same key as her
+    // sentence, so a key-only comparison would leave "I are you sick" in the file and
+    // let it be spoken. Her sentence is written exactly as she wrote it (owner, Dec 11).
+    if (had === narration) return scene;
+    noteRemoved(sceneNumber, had);
+    return { ...scene, narration };
   });
   const changedScenes = next
     .map((scene, i) => (scene === script[i] ? null : (scene.sceneNumber ?? i + 1)))
@@ -479,6 +599,8 @@ export function enforceWholeClientSentences<S extends { narration?: string | nul
     changedScenes,
     ...report(result),
     unassignedScenes,
+    silentScenes,
+    removedLines,
     reserved: fit.reserved,
   };
 }
