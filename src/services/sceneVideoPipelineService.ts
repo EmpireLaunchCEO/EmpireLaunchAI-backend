@@ -1202,11 +1202,30 @@ export function concatClips(inputs: string[], output: string, opts?: ConcatOptio
         const win = probes[i].seconds;
         const trueSpeech = speechEndOf(inputs[i]);
         // Fit = the REAL narration end (+50ms sample guard, capped to the stream
-        // length and the window). Never trims speech — renderClip already fitted
-        // the TTS to the window at the source; this only tells the scheduler how
-        // long the voice actually runs.
+        // length). Never trims speech — renderClip already fitted the TTS to the
+        // window at the source; this only tells the scheduler how long the voice
+        // actually runs.
         const fitBase = trueSpeech > 0 ? Math.min(trueSpeech + 0.05, probes[i].audioSeconds) : probes[i].audioSeconds;
-        const fit = Math.max(0.05, Math.min(fitBase, win)).toFixed(3);
+        // A LINE IS NEVER TRIMMED TO ITS WINDOW (rule 37 — every word of every spoken
+        // line, or the fit shortens elsewhere). `win` is the PICTURE's window, not a
+        // budget for the voice: this used to clamp the narration to it
+        // (`min(fitBase, win)`), which cut the end of a sentence whenever a scene's
+        // speech ran longer than the window it was planned with — the closing line of
+        // a grown scene (planned 5s, spoken 8s) went out as "…dot" with no "com". The
+        // words win: the track keeps its whole measured speech, the sequential
+        // placement below stops the next line starting on top of it, and the ONE
+        // length fit at the end of the pipeline compresses the whole shot onto the
+        // length the client picked. Only the room actually left in the file may
+        // shorten a track, and when even that cannot hold the line the render fails
+        // naming the scene instead of shipping half a word.
+        const speechNeedSec = Math.max(0.05, fitBase);
+        const roomMs = Math.max(0, videoTotalMs - videoStartMs - 100);
+        if (speechNeedSec * 1000 > roomMs + 5) {
+          throw new Error(
+            `NARRATION_TRACK_TRUNCATED track=${aIdx} window=${win.toFixed(2)}s speech=${speechNeedSec.toFixed(2)}s room=${(roomMs / 1000).toFixed(2)}s — the narration cannot fit in the ${(videoTotalMs / 1000).toFixed(1)}s file without cutting the last word. Refusing to deliver a line cut mid-word.`,
+          );
+        }
+        const fit = Math.min(speechNeedSec, roomMs / 1000).toFixed(3);
         // FINAL-BUDGET CLAMP (single-voice + never cut the last word + never drift
         // past the planned band): the track starts at the LATER of its own video
         // start and the previous track's speech end — but never so late that its
@@ -4023,43 +4042,115 @@ export function planDeliveredDurationFit(input: { measuredSeconds: number; selec
  *  length she chose. One local ffmpeg pass, zero paid seconds.
  *
  *  A fit that does not make the length CLOSER is thrown away rather than shipped. */
+/** HOW MUCH OF THE FILE IS KEPT CLEAR AFTER THE LAST SPOKEN WORD. The length fit
+ *  ends the delivered file with a hard `-t <selection>`; the closing line must finish
+ *  this far before it, so the cut can never land inside the last word. */
+export const DELIVERED_TAIL_GUARD_SECONDS = 0.15;
+/** atempo accepts 0.5-2.0 per instance; a bigger request is split into stages so the
+ *  voice is always sped by exactly the ratio asked for. */
+function atempoChain(rate: number): string {
+  const stages: string[] = [];
+  let r = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  while (r > 2) { stages.push('atempo=2.0'); r /= 2; }
+  while (r < 0.5) { stages.push('atempo=0.5'); r *= 2; }
+  stages.push(`atempo=${r.toFixed(4)}`);
+  return stages.join(',');
+}
+/** THE LAST WORD IS NEVER THE PRICE OF THE LENGTH.
+ *
+ *  `-t <selection>` on the retime is a hard cut on the OUTPUT: whatever audio sits at
+ *  that instant is gone. When the closing line runs to the end of the assembled file —
+ *  a scene grown to hold its narration, exactly what `narrationOverrunFitted` records —
+ *  the cut lands inside the last word. Her 15s run (project e23c62c9) shipped with the
+ *  audio stream 15.061s against a 15.000s picture and said "…Empirelaunchai dot" with
+ *  no "com".
+ *
+ *  So the narration is MEASURED before the fit and the audio is fitted a hair harder
+ *  than the picture whenever it would otherwise end inside the guard: atempo keeps every
+ *  sample (pitch preserved, nothing dropped), the picture still lands on the length she
+ *  picked, and the delivered speech end is measured on the file that is about to ship.
+ *  A fit that still loses the tail is thrown away rather than delivered — an out-of-band
+ *  length is visible on the row, a missing word is not.
+ */
 export async function fitDeliveredFileToSelection(
   file: string,
   selectedSeconds: number,
-): Promise<{ applied: boolean; path: string; before: number; after: number; factor: number; strategy: 'none' | 'retime'; reason: string; inBand: boolean }> {
+): Promise<{ applied: boolean; path: string; before: number; after: number; factor: number; strategy: 'none' | 'retime'; reason: string; inBand: boolean; speechEndSec?: number; deliveredSpeechEndSec?: number; tailGuardSec?: number; audioScale?: number }> {
   const before = probeDuration(file);
   const plan = planDeliveredDurationFit({ measuredSeconds: before, selectedSeconds });
   const declined = { applied: false, path: file, before, after: before, factor: plan.factor, strategy: plan.strategy, reason: plan.reason, inBand: deliveredDurationInBand(before, selectedSeconds) };
   if (!plan.needed || plan.strategy !== 'retime' || !file || !fs.existsSync(file)) return declined;
   const out = `${file}.duration-fit.mp4`;
-  const atempo = Math.round((1 / plan.factor) * 10000) / 10000;
-  const pts = plan.factor.toFixed(6);
+  const speechEndSec = Math.max(0, measureTrueSpeechEndMs(file) / 1000);
   const cap = String(selectedSeconds);
-  const args = inputHasAudio(file)
-    ? ['-y', '-i', file,
-       '-filter_complex', `[0:v]setpts=PTS*${pts},fps=30[v];[0:a]atempo=${atempo.toFixed(4)}[a]`,
-       '-map', '[v]', '-map', '[a]', '-t', cap,
-       '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-       '-c:a', 'aac', '-movflags', '+faststart', out]
-    : ['-y', '-i', file,
-       '-vf', `setpts=PTS*${pts},fps=30`, '-t', cap, '-an',
-       '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-       '-movflags', '+faststart', out];
-  await new Promise<void>((resolve, reject) => {
-    execFile('ffmpeg', args, { maxBuffer: 32 * 1024 * 1024, timeout: mediaToolTimeoutMs('ffmpeg') }, (err, _stdout, stderr) => {
-      if (err) {
-        if (isMediaToolTimeout(err)) reject(mediaToolTimeoutError('ffmpeg', 'fitDeliveredFileToSelection'));
-        else reject(new Error('ffmpeg duration fit exited with code ' + (err.code ?? '') + ': ' + String(stderr || err.message).split('\n').filter(Boolean).slice(-3).join(' ')));
-      } else resolve();
+  const pts = plan.factor.toFixed(6);
+  let guardSec = DELIVERED_TAIL_GUARD_SECONDS;
+  let lastReason = plan.reason;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    // The audio's clock. It follows the picture unless the voice would end inside the
+    // cut, in which case it is compressed just enough to finish inside the guard.
+    let audioScale = plan.factor;
+    let appliedGuard = 0;
+    if (speechEndSec > 0) {
+      const room = Math.max(0.2, selectedSeconds - guardSec);
+      if (speechEndSec * plan.factor > room) {
+        audioScale = room / speechEndSec;
+        appliedGuard = guardSec;
+      }
+    }
+    const audioFilter = atempoChain(1 / audioScale);
+    const args = inputHasAudio(file)
+      ? ['-y', '-i', file,
+         '-filter_complex', `[0:v]setpts=PTS*${pts},fps=30[v];[0:a]${audioFilter}[a]`,
+         '-map', '[v]', '-map', '[a]', '-t', cap,
+         '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+         '-c:a', 'aac', '-movflags', '+faststart', out]
+      : ['-y', '-i', file,
+         '-vf', `setpts=PTS*${pts},fps=30`, '-t', cap, '-an',
+         '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+         '-movflags', '+faststart', out];
+    await new Promise<void>((resolve, reject) => {
+      execFile('ffmpeg', args, { maxBuffer: 32 * 1024 * 1024, timeout: mediaToolTimeoutMs('ffmpeg') }, (err, _stdout, stderr) => {
+        if (err) {
+          if (isMediaToolTimeout(err)) reject(mediaToolTimeoutError('ffmpeg', 'fitDeliveredFileToSelection'));
+          else reject(new Error('ffmpeg duration fit exited with code ' + (err.code ?? '') + ': ' + String(stderr || err.message).split('\n').filter(Boolean).slice(-3).join(' ')));
+        } else resolve();
+      });
     });
-  });
-  const after = probeDuration(out);
-  if (!(Math.abs(after - selectedSeconds) < Math.abs(before - selectedSeconds))) {
-    try { fs.unlinkSync(out); } catch { /* best-effort */ }
-    return { ...declined, applied: false, reason: 'fit-did-not-improve' };
+    const after = probeDuration(out);
+    // DID THE WORDS SURVIVE? Measured on the file that would ship, not on the plan.
+    const deliveredSpeechEndSec = inputHasAudio(out) ? Math.max(0, measureTrueSpeechEndMs(out) / 1000) : 0;
+    const expectedSpeechEnd = speechEndSec > 0 ? speechEndSec * audioScale : 0;
+    const keptTheTail = speechEndSec <= 0 || deliveredSpeechEndSec >= expectedSpeechEnd - 0.06;
+    if (!keptTheTail) {
+      // The cut still landed on the voice: throw this attempt away and try a wider
+      // guard. Nothing that loses a word is ever renamed over the file.
+      try { fs.unlinkSync(out); } catch { /* best-effort */ }
+      lastReason = 'tail-cut';
+      guardSec = Math.min(0.5, guardSec * 2);
+      continue;
+    }
+    if (!(Math.abs(after - selectedSeconds) < Math.abs(before - selectedSeconds))) {
+      try { fs.unlinkSync(out); } catch { /* best-effort */ }
+      return { ...declined, applied: false, reason: 'fit-did-not-improve' };
+    }
+    fs.renameSync(out, file);
+    return {
+      applied: true,
+      path: file,
+      before,
+      after,
+      factor: plan.factor,
+      strategy: 'retime',
+      reason: appliedGuard > 0 ? `${plan.reason}-tail-guarded` : plan.reason,
+      inBand: deliveredDurationInBand(after, selectedSeconds),
+      speechEndSec: Math.round(speechEndSec * 1000) / 1000,
+      deliveredSpeechEndSec: Math.round(deliveredSpeechEndSec * 1000) / 1000,
+      tailGuardSec: appliedGuard,
+      audioScale,
+    };
   }
-  fs.renameSync(out, file);
-  return { applied: true, path: file, before, after, factor: plan.factor, strategy: 'retime', reason: plan.reason, inBand: deliveredDurationInBand(after, selectedSeconds) };
+  return { ...declined, applied: false, reason: lastReason, speechEndSec: Math.round(speechEndSec * 1000) / 1000 };
 }
 
 export function normalizePlanTimeBudget(script: SceneScript[], targetDuration: number, opts?: { dissolveCompensate?: boolean }): SceneScript[] {
@@ -6299,10 +6390,17 @@ if (!skipGeneration) {
       // variants and the upload), so the number the row carries and the bytes the
       // client downloads are the same artefact. A narration overrun is compressed
       // here — never allowed to extend the video — and zero paid seconds are spent.
-      let durationFit: { applied: boolean; before: number; after: number; factor: number; strategy: string; reason: string; inBand: boolean } | undefined;
+      let durationFit: { applied: boolean; before: number; after: number; factor: number; strategy: string; reason: string; inBand: boolean; speechEndSec?: number; deliveredSpeechEndSec?: number; tailGuardSec?: number; audioScale?: number } | undefined;
       try {
         const fit = await fitDeliveredFileToSelection(assembled, selectedDurationSeconds);
-        durationFit = { applied: fit.applied, before: fit.before, after: fit.after, factor: fit.factor, strategy: fit.strategy, reason: fit.reason, inBand: fit.inBand };
+        durationFit = { applied: fit.applied, before: fit.before, after: fit.after, factor: fit.factor, strategy: fit.strategy, reason: fit.reason, inBand: fit.inBand,
+          // THE WORDS ARE MEASURED ON THE DELIVERED FILE: where the narration actually ends
+          // (and how far inside the cut it finishes) is recorded, so a tail that was
+          // protected — or a line that ended early — is visible on the row, not guessed at.
+          ...(fit.speechEndSec !== undefined ? { speechEndSec: fit.speechEndSec } : {}),
+          ...(fit.deliveredSpeechEndSec !== undefined ? { deliveredSpeechEndSec: fit.deliveredSpeechEndSec } : {}),
+          ...(fit.tailGuardSec ? { tailGuardSec: fit.tailGuardSec } : {}),
+          ...(fit.audioScale !== undefined && fit.audioScale !== fit.factor ? { audioScale: fit.audioScale } : {}) };
         if (fit.applied) assembled = fit.path;
         trace(`duration_fit project=${projectId} selected=${selectedDurationSeconds}s before=${fit.before.toFixed(2)}s after=${fit.after.toFixed(2)}s applied=${fit.applied} factor=${fit.factor} reason=${fit.reason} inBand=${fit.inBand}`);
         if (!fit.inBand) trace(`delivered_duration_out_of_band project=${projectId} selected=${selectedDurationSeconds}s measured=${fit.after.toFixed(2)}s reason=${fit.reason}`);
