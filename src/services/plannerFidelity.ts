@@ -746,6 +746,11 @@ export interface NarrationSanitizeOptions {
   /** Lines that must NEVER be touched — the owner's dictated opening and the
    *  end-flash domain line. */
   protect?: unknown;
+  /** The CLIENT'S OWN identity — their domain and the business name inside it
+   *  (see requestedVisuals.extractClientIdentity). OWNER (Dec 11): a video that
+   *  says "go to <their site>" must keep saying it, so a removal that would take
+   *  one of these tokens with it is REFUSED and the line stands whole. */
+  mustKeep?: unknown;
 }
 
 export interface NarrationSanitizeResult {
@@ -756,6 +761,18 @@ export interface NarrationSanitizeResult {
   /** True when removing would have emptied the line, so her whole sentence was
    *  kept instead (the pass tidies a line; it never deletes the only one). */
   keptWholeLine?: boolean;
+  /** True when a removal would have taken the client's own domain / business
+   *  name out of the line, so the line was returned whole instead (Dec 11). */
+  identityKept?: boolean;
+}
+
+/** True when a removal (`after`) loses a token of the client's own identity
+ *  (`mustKeep`) that `before` still carried. Pure. */
+function dropsClientIdentity(before: string, after: string, mustKeep: string[]): boolean {
+  if (!mustKeep.length) return false;
+  const b = before.toLowerCase();
+  const a = after.toLowerCase();
+  return mustKeep.some((k) => b.includes(k) && !a.includes(k));
 }
 
 function protectedText(raw: unknown): string[] {
@@ -781,7 +798,10 @@ function protectedText(raw: unknown): string[] {
  *     takes that clause with it.
  *  Protected lines (dictated opening, domain line) and integrated phrases
  *  ("…that gives you 76 video creations a month.") are untouched; clean
- *  narration comes back byte-identical. Pure + deterministic. */
+ *  narration comes back byte-identical. The client's OWN domain / business name
+ *  (`mustKeep`, owner Dec 11) is never stripped: a phrase carrying it is not a
+ *  candidate, and a removal that would take it out is refused. Pure +
+ *  deterministic. */
 export function sanitizeComponentSpliceFromNarration(
   narration: unknown,
   opts: NarrationSanitizeOptions = {},
@@ -789,8 +809,13 @@ export function sanitizeComponentSpliceFromNarration(
   const text = String(narration ?? '');
   if (!text.trim()) return { text, removed: [] };
   const protect = protectedText(opts.protect);
+  const mustKeep = protectedText(opts.mustKeep);
   const candidates = normalizePhraseList(opts.phrases).filter(
-    (p) => !protect.some((pr) => pr.includes(p.toLowerCase()) || p.toLowerCase().includes(pr)),
+    (p) =>
+      !protect.some((pr) => pr.includes(p.toLowerCase()) || p.toLowerCase().includes(pr)) &&
+      // A component phrase that CONTAINS the client's own site/name is not a
+      // stray fragment — it is her CTA. Never a candidate (owner, Dec 11).
+      !mustKeep.some((k) => p.toLowerCase().includes(k)),
   );
   if (!candidates.length) return { text, removed: [] };
   // Longest phrase first so "EmpireLaunch Ai — the new content creation
@@ -801,6 +826,7 @@ export function sanitizeComponentSpliceFromNarration(
     .map((phrase) => ({ phrase, re: phraseRegExp(phrase) }));
 
   const removed: string[] = [];
+  let identityKeptAny = false;
   const chunks = text.split(/(?<=[.!?])\s+/);
   const outChunks: string[] = [];
   for (const chunk of chunks) {
@@ -815,20 +841,36 @@ export function sanitizeComponentSpliceFromNarration(
       outChunks.push(chunk);
       continue;
     }
+    let identityKept = false;
     for (let pass = 0; pass < 4; pass++) {
       const hit = findSplice(body, phrases);
       if (!hit) break;
       const next = removeSplice(body, hit);
       if (next === body) break;
+      // THE CLIENT'S OWN SITE IS NEVER STRIPPED (owner, Dec 11): the removal
+      // would take their domain / business name with it, so it is refused and
+      // the line stands whole rather than shipping a video that forgot to say
+      // where to go.
+      if (dropsClientIdentity(body, next, mustKeep)) {
+        identityKept = true;
+        break;
+      }
       removed.push(hit.phrase);
       body = next;
     }
+    // The refused removal leaves the line as it stood; the rest of the pass still
+    // runs, so a stray fragment elsewhere in the line is still tidied away.
+    if (identityKept) identityKeptAny = true;
     if (!body.trim()) continue; // the whole sentence was the fragment
     const needsTerm = !/[.!?]$/.test(body.trim());
     outChunks.push(`${body.trim()}${needsTerm ? term || '.' : ''}`);
   }
-  if (!removed.length) return { text, removed };
+  const keptFlag = identityKeptAny ? { identityKept: true } : {};
+  if (!removed.length) return { text, removed, ...keptFlag };
   const joined = outChunks.join(' ').replace(/\s+/g, ' ').trim();
+  // LAST WORD (owner, Dec 11): whatever the clause repairs did, the client's own
+  // site/name survives — if it did not, the line is returned whole.
+  if (dropsClientIdentity(text, joined, mustKeep)) return { text, removed: [], identityKept: true };
   // A FRAGMENT IS NOT THE SENTENCE (owner, Dec 5 — repair before refusal).
   // Her brief was her ad copy, so each scene's narration was one of her own
   // sentences AND one of the relayed components: this pass deleted them whole,
@@ -844,8 +886,8 @@ export function sanitizeComponentSpliceFromNarration(
   const wordsLeft = joined ? joined.split(/\s+/).filter(Boolean).length : 0;
   const stump = wordsLeft < 3;
   const lostBackbone = !hasFiniteVerb(joined) && hasFiniteVerb(text);
-  if (stump || lostBackbone) return { text, removed, keptWholeLine: true };
-  return { text: joined, removed };
+  if (stump || lostBackbone) return { text, removed, keptWholeLine: true, ...keptFlag };
+  return { text: joined, removed, ...keptFlag };
 }
 
 export interface PlanSpliceSanitizeResult<S extends SceneLike> {
@@ -856,6 +898,9 @@ export interface PlanSpliceSanitizeResult<S extends SceneLike> {
   /** 1-based scene numbers whose only line the pass tried to delete and kept
    *  whole instead — the repair, named for the trace. */
   keptScenes?: number[];
+  /** 1-based scene numbers whose line was kept whole because a removal would
+   *  have taken the client's own domain / business name with it (Dec 11). */
+  identityScenes?: number[];
 }
 
 /** Plan-level defect-2 pass — one sanitized narration per scene. Scenes with
@@ -868,16 +913,18 @@ export function sanitizePlanComponentSplices<S extends SceneLike>(
   const changedScenes: number[] = [];
   const removed: string[] = [];
   const keptScenes: number[] = [];
+  const identityScenes: number[] = [];
   const next = script.map((scene, i) => {
     const res = sanitizeComponentSpliceFromNarration(scene.narration, opts);
     if (res.keptWholeLine) keptScenes.push(scene.sceneNumber ?? i + 1);
+    if (res.identityKept) identityScenes.push(scene.sceneNumber ?? i + 1);
     if (res.text === scene.narration) return scene;
     changedScenes.push(scene.sceneNumber ?? i + 1);
     removed.push(...res.removed);
     return { ...scene, narration: res.text };
   });
-  if (!changedScenes.length) return { script, changedScenes, removed, keptScenes };
-  return { script: next, changedScenes, removed, keptScenes };
+  if (!changedScenes.length) return { script, changedScenes, removed, keptScenes, identityScenes };
+  return { script: next, changedScenes, removed, keptScenes, identityScenes };
 }
 
 /** DEEP NAVY panel for on-screen bullets (owner typed "Yes" to "white text on
