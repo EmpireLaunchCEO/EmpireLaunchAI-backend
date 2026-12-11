@@ -49,6 +49,12 @@ const DASH_LIST_MARKER = /((?:[-•▪]\s+[^\n.!?]{3,110}(\s*[.!?]\s*|\s*;|\n)){
 const FLASH_MARKER =
   /\bflashing?\b|\bflash\b|\bmake\s+[^.!?\n]{1,70}\s+flash\b|\bpop\s*(?:up)?\s*(?:at the end)?\s*\b/i;
 const DOMAIN_RE = /\b(?:[A-Za-z0-9][A-Za-z0-9-]{0,40}\.)+[A-Za-z]{2,}\b/gi;
+/** A CTA that NAMES the site — "go to empirelaunchai.com", "visit …", "check out
+ *  …". OWNER (Dec 11): a client who types "go to <their site>" has asked for the
+ *  line to be SPOKEN and for their name to flash at the end, whether or not she
+ *  ever says the word "flash". Group 1 is the domain. */
+const CTA_DOMAIN_RE =
+  /\b(?:go\s+to|goto|visit|check\s+out|head\s+to|shop\s+at|sign\s+up\s+at|find\s+(?:us|me)\s+at|see\s+(?:us|me)\s+at)\s+(?:(?:our|my|the|us)\s+)?(?:(?:web\s*)?site|website|page)?\s*((?:[A-Za-z0-9][A-Za-z0-9-]{0,40}\.)+[A-Za-z]{2,})\b/gi;
 const MOOD_POSITIVE_PERSON =
   /(?:people|someone|a person|they|them|viewers?|users?)\s+(?:relaxing|enjoying|having fun|doing what they love|spending time|laughing|smiling|happy|peaceful|calm|taking|unwinding)[^.!?\n]{0,100}/i;
 const MOOD_DESCRIPTIVE =
@@ -127,18 +133,58 @@ export function extractBullets(raw: string): string[] {
   return found;
 }
 
+/** The LAST domain the brief sends the client to ("go to …", "visit …"). */
+function ctaDomain(t: string): string | undefined {
+  CTA_DOMAIN_RE.lastIndex = 0;
+  let last: string | undefined;
+  let m: RegExpExecArray | null;
+  while ((m = CTA_DOMAIN_RE.exec(t)) !== null) {
+    if (m[1]) last = m[1];
+  }
+  CTA_DOMAIN_RE.lastIndex = 0;
+  return last;
+}
+
 /** End-flash domain: the domain inside the sentence that mentions "flash";
- *  falling back to the LAST domain mentioned anywhere in the brief. */
+ *  falling back to the LAST domain mentioned anywhere in the brief.
+ *  OWNER (Dec 11): a brief that says "go to <their site>" IS a request for the
+ *  end flash — her words must be spoken AND her name must flash — so a CTA
+ *  naming a domain produces the flash even when the word "flash" never appears. */
 export function extractEndFlash(raw: string): { text: string } | undefined {
   const t = clean(raw);
   const flashAt = t.search(FLASH_MARKER);
-  if (flashAt === -1) return undefined;
+  if (flashAt === -1) {
+    const cta = ctaDomain(t);
+    return cta ? { text: cta } : undefined;
+  }
   const flashSentence = t.slice(Math.max(0, flashAt - 140), Math.min(t.length, flashAt + 140));
   const near = flashSentence.match(DOMAIN_RE);
   if (near && near.length) return { text: near[near.length - 1] };
   const all = t.match(DOMAIN_RE);
   if (all && all.length) return { text: all[all.length - 1] };
   return undefined;
+}
+
+/** THE CLIENT'S OWN IDENTITY — every domain the client typed, plus the business
+ *  name inside it ("EmpireLaunchAI.com" → "EmpireLaunchAI"). OWNER (Dec 11):
+ *  a video that says "go to <their site>" must keep saying it, so these tokens
+ *  are handed to the defect-2 splice pass as MUST-KEEP and can never be
+ *  stripped out of narration. Deterministic, from the client's own text only. */
+export function extractClientIdentity(raw: string): string[] {
+  const t = clean(raw);
+  const out: string[] = [];
+  const push = (v: string) => {
+    const s = clean(v)
+      .replace(/^www\./i, '')
+      .replace(/[\s.!?;:,]+$/, '');
+    if (s.length >= 4 && !out.some((o) => o.toLowerCase() === s.toLowerCase())) out.push(s);
+  };
+  for (const domain of t.match(DOMAIN_RE) ?? []) {
+    push(domain);
+    const label = domain.replace(/^www\./i, '').split('.')[0] ?? '';
+    if (label.length >= 5) push(label);
+  }
+  return out;
 }
 
 /** Cut a mood phrase before a negated alternative / chat residue so the

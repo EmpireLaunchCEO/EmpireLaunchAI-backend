@@ -6,7 +6,7 @@ import ffmpeg from 'fluent-ffmpeg';
 import { eq, asc, and, desc, inArray, or } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { soraVideoService, snapSora16or20, SORA_SCENE_SIZE, soraCallBudget } from './soraVideoService.js';
-import { buildBriefOverlaySpec, buildDictationSection, extractRequestedVisuals, userConversationText } from './requestedVisuals.js';
+import { buildBriefOverlaySpec, buildDictationSection, extractClientIdentity, extractRequestedVisuals, userConversationText } from './requestedVisuals.js';
 import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulletPanels, enforcePlannerFidelity, grammarizeYouBenefitSplice, mergePerSceneBullets, resolveEndFlashTiming, sanitizePlanComponentSplices } from './plannerFidelity.js';
 import {
   veoVideoService,
@@ -4629,6 +4629,16 @@ export class SceneVideoPipelineService {
     // user turns) BEFORE any instruction-residue stripping, so they survive the
     // transformation -> planner -> overlay chain. Never invents: absent asks -> {}.
     const requested = extractRequestedVisuals(cleanIdea + ' ' + userConversationText(input.conversation));
+    // THE CLIENT'S OWN SITE AND NAME (owner, Dec 11): when a client says "go to
+    // <their site>" the video must SAY it and their business name must flash on
+    // screen. Their domain (and the business name inside it) is extracted here
+    // from their own words only, and handed to the defect-2 splice pass as
+    // MUST-KEEP so no clean-up pass can ever strip it back out of narration.
+    const clientIdentity = extractClientIdentity(
+      [cleanIdea, userConversationText(input.conversation), ...(Array.isArray(input.components) ? input.components : [])]
+        .filter(Boolean)
+        .join(' '),
+    );
     // CLIENT-STATED IMAGERY (owner Nov 9 — "it just ignores the background, even
     // though in the chat it acknowledged it"): what she said she wants to SEE is
     // the image instruction. Extracted deterministically here and carried into the
@@ -5156,10 +5166,12 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // on-screen bullet panel is untouched (it lives in the overlay spec below).
     // Pure; zero LLM/DB/paid calls.
     const splicePass = narrationAuthoritative
-      ? { script: planned, changedScenes: [] as number[], removed: [] as string[], keptScenes: [] as number[] }
+      ? { script: planned, changedScenes: [] as number[], removed: [] as string[], keptScenes: [] as number[], identityScenes: [] as number[] }
       : sanitizePlanComponentSplices(planned, {
           phrases: [...inventory, ...f4SellingPoints],
           protect: [requested.dictatedOpening, requested.endFlash?.text],
+          // Her own site/name is never a fragment to tidy away (owner, Dec 11).
+          mustKeep: [...clientIdentity, requested.endFlash?.text],
         });
     if (splicePass.changedScenes.length) {
       planned.splice(0, planned.length, ...splicePass.script);
@@ -5170,6 +5182,12 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // going silent, so the copy-gap gate never refuses a plan that had the copy.
     if ((splicePass.keptScenes ?? []).length) {
       trace(`planner_fidelity_splice_kept project=${projectId} scenes=[${(splicePass.keptScenes ?? []).join(',')}] — her own sentence kept whole rather than emptying the scene`);
+    }
+    // THE CLIENT'S OWN SITE STAYS SAID (owner, Dec 11): the pass refused a removal
+    // that would have taken her domain / business name with it, so the line stands
+    // whole — named here so the trace says which scene and why.
+    if ((splicePass.identityScenes ?? []).length) {
+      trace(`planner_fidelity_splice_identity_kept project=${projectId} scenes=[${(splicePass.identityScenes ?? []).join(',')}] — the client's own site/name stays in the line`);
     }
     // RENDER #7 OVERLAYS + SCREENSHOT OVERRIDES (owner ADJUST #2 — OPT-IN metadata;
     // absent = pixel-exact current output). Normalized here so the persisted record
