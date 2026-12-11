@@ -2065,12 +2065,48 @@ export function electFacelessVeoScenes(
   // ships longer than she asked for.
   const hostable = Math.floor(slotSum + stillSlack);
   const modelSeconds = veoFacelessMotionBudgetSeconds(requestedSeconds);
-  const budget = hostable >= modelSeconds - 1
+  let budget = hostable >= modelSeconds - 1
     ? Math.min(modelSeconds, Math.floor(plannedTotal))
     : Math.min(modelSeconds, hostable);
-  const seconds = candidates.length
-    ? bestVeoTargetSum(budget, Math.min(VEO_FACELESS_MOTION_CALLS, candidates.length))
-    : [];
+  // A TAKE MUST FIT THE SLOT IT LANDS ON (owner, Dec 5: "15 seconds means 15").
+  // `hostable` above credits EVERY candidate's slot as motion space, but only the
+  // scenes that actually RECEIVE a take grow, and only out of the stills' slack
+  // above their floor. When the elected take is longer than its own slot and the
+  // stills already sit on that floor, the growth cannot be absorbed: the fit
+  // reports the leftover and the file ships LONGER than she asked for — a 15s
+  // request with a 6s take on a 5s CTA slot between two 6s stills came out 16.4s.
+  // So step the budget down until the take plan it buys fits whole. Buying one
+  // tier less motion is right; shipping a longer video than she picked is not.
+  const baselineDelivered = deliveredVideoDuration(script);
+  // The length she picked is a WHOLE second (10/15/30), and the plan's own total
+  // carries the dissolve rounding (15.4 for a 15s request). Read the ceiling off
+  // the whole second, so the plan's own fractional drift is never spent twice as
+  // permission to grow the file a further second.
+  const longestAcceptable = Math.round(requestedSeconds) + 1;
+  let seconds: number[] = [];
+  let leastGrowth: number[] = [];
+  let leastUnabsorbed = Infinity;
+  for (let b = budget; b >= VEO_SCENE_MIN_TAKE_SECONDS; b--) {
+    const takePlan = candidates.length
+      ? bestVeoTargetSum(b, Math.min(VEO_FACELESS_MOTION_CALLS, candidates.length))
+      : [];
+    if (!takePlan.length) continue;
+    const hosts = candidates.slice(0, takePlan.length);
+    const hostSet = new Set(hosts.map((c) => c.scene));
+    const growth = hosts.reduce(
+      (a, c, i) => a + Math.max(0, takePlan[i] - dur(byScene.get(c.scene)!)),
+      0,
+    );
+    const slack = script
+      .filter((s) => !hostSet.has(s.sceneNumber))
+      .reduce((a, s) => a + Math.max(0, dur(s) - MIN_STILL_SCENE_SECONDS), 0);
+    const unabsorbed = Math.max(0, growth - slack);
+    if (unabsorbed < leastUnabsorbed) { leastGrowth = takePlan; leastUnabsorbed = unabsorbed; }
+    if (baselineDelivered + unabsorbed <= longestAcceptable) { seconds = takePlan; budget = b; break; }
+  }
+  // Never leave a video with no motion at all: if even the smallest take plan
+  // overshoots, buy the smallest one and let the fit report what it could not absorb.
+  if (!seconds.length) seconds = leastGrowth;
   const elected = candidates.slice(0, seconds.length).map((c, i) => ({
     scene: c.scene,
     seconds: seconds[i],
