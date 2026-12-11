@@ -8,6 +8,10 @@ import { db, schema } from '../db/index.js';
 import { soraVideoService, snapSora16or20, SORA_SCENE_SIZE, soraCallBudget } from './soraVideoService.js';
 import { buildBriefOverlaySpec, buildDictationSection, extractClientIdentity, extractRequestedVisuals, userConversationText } from './requestedVisuals.js';
 import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulletPanels, enforcePlannerFidelity, grammarizeYouBenefitSplice, mergePerSceneBullets, resolveEndFlashTiming, sanitizePlanComponentSplices } from './plannerFidelity.js';
+// HER COPY IS SPOKEN IN WHOLE SENTENCES (owner, Dec 11 — run e23c62c9): the inventory
+// cut her sentences in half at commas and at 100 characters, and the planner spoke the
+// halves as whole lines. See clientCopySentences.ts.
+import { enforceWholeClientSentences, extractClientCopySentences, isFormatAskText, isFragmentOfClientSentence, narrationSpeaksSentence, sentenceKey, splitClientSentences } from './clientCopySentences.js';
 import {
   veoVideoService,
   VEO_PROVIDER_TAG,
@@ -2559,7 +2563,7 @@ export interface ComponentInventoryInput {
 export interface ArcFlags { hook: boolean; about: boolean; cta: boolean }
 const INVENTORY_CAP = 14;               // bounded so the prompt stays focused
 const COMPONENT_MAX_CHARS = 160;        // longest inventory item we emit
-const COMPONENT_PREFER_MAX_CHARS = 100; // long chunks are cut at the last word ≤ this
+const COMPONENT_SENTENCE_MAX_CHARS = 400; // a WHOLE sentence of hers is never cut to fit
 
 /* ─── DIRECTIVE vs CONTENT (owner Nov 5 — defect 1) ─────────────────────
  * The inventory is built from the client's OWN WORDS, and those words carry
@@ -2717,24 +2721,16 @@ function isSameStatement(a: string, b: string): boolean {
   const charCoverage = shorter.replace(/ /g, '').length / longer.replace(/ /g, '').length;
   return wordCoverage >= DEDUPE_COVERAGE || charCoverage >= DEDUPE_COVERAGE;
 }
-/** Deterministically split free text into short, concrete component chunks. */
+/** Deterministically split free text into the client's WHOLE sentences.
+ *  A SENTENCE IS NEVER CUT IN HALF (owner, Dec 11 — run e23c62c9): this used to split
+ *  long sentences on commas and truncate them at 100 characters, which turned her
+ *  "Save time and money, get more done without doing a lot!" into the component
+ *  "Save time and money." and "…paying for credits to get 1 thing done?" into
+ *  "IAre you sick and tired of paying for." — and the planner spoke both as whole
+ *  lines. A long sentence is now carried whole; the inventory's length ceiling decides
+ *  whether an item is emitted, and nothing decides where her sentence stops but her. */
 function chunkText(text: string): string[] {
-  const out: string[] = [];
-  for (const sentence of String(text || '').split(/(?<=[.!?])\s+|\n+/)) {
-    const s = sentence.replace(/\s+/g, ' ').trim();
-    if (!s || s.length < 3) continue;
-    if (s.length <= COMPONENT_MAX_CHARS) { out.push(s); continue; }
-    // Long sentence → split on commas/semicolons into clauses; keep ≤ max.
-    for (const clause of s.split(/\s*[,;]\s*/)) {
-      const c = clause.trim();
-      if (!c || c.length < 3) continue;
-      if (c.length <= COMPONENT_MAX_CHARS) { out.push(c); continue; }
-      const cut = c.slice(0, COMPONENT_PREFER_MAX_CHARS);
-      const at = cut.lastIndexOf(' ');
-      out.push(at > 20 ? cut.slice(0, at).trim() : cut.trim());
-    }
-  }
-  return out;
+  return splitClientSentences(text).filter((s) => s.length >= 3);
 }
 /**
  * Deterministic extraction of every concrete relayed component from (a) the
@@ -2744,11 +2740,43 @@ function chunkText(text: string): string[] {
  * canonical tokens; everything else is carried as short sentence/clause chunks.
  * Deduped case-insensitively, capped at INVENTORY_CAP, deterministic ordering.
  */
+/** THE CLIENT'S COPY, WHOLE (owner, Dec 11 — run e23c62c9): every whole sentence of her
+ *  own copy, in her own order, from the brief and her chat turns — chat residue,
+ *  internal talk-points and format asks filtered out. This is the ONE list the
+ *  inventory and the narration scheduler both read, so a component can never be half
+ *  of a sentence the video is able to speak whole. Pure. */
+export function clientCopySentencesFor(input: {
+  cleanBrief?: string;
+  brief?: string;
+  conversation?: ConversationTurn[] | null;
+}): string[] {
+  const raw = extractClientCopySentences(
+    { brief: input.brief ?? input.cleanBrief ?? '', conversation: input.conversation ?? [] },
+    { isResidue: (s) => isChatResidueText(s) || isInternalTalkPoint(s) },
+  );
+  // A WELD IS NOT A SENTENCE: when one candidate only restates another
+  // ("EmpireLaunchAi — the This platform is a must have cor content creation." beside
+  // "This platform is a must have cor content creation."), her own shortest form is the
+  // sentence — the same proportional rule the inventory's dedupe uses.
+  const out: string[] = [];
+  for (const s of raw) {
+    const dup = out.findIndex((o) => isSameStatement(o, s));
+    if (dup === -1) {
+      out.push(s);
+      continue;
+    }
+    if ((out[dup] as string).length > s.length) out[dup] = s;
+  }
+  return out;
+}
 export function buildComponentInventory(input: ComponentInventoryInput): string[] {
   const out: string[] = [];
-  const push = (raw: string) => {
+  // HER WHOLE SENTENCES FIRST: a candidate that is only a PART of one of them is a
+  // fragment and never becomes a component (owner, Dec 11 — run e23c62c9).
+  const clientSentences = clientCopySentencesFor(input);
+  const push = (raw: string, maxChars: number = COMPONENT_MAX_CHARS) => {
     const v = normalizeComponent(raw);
-    if (!v || v.length < 3 || v.length > COMPONENT_MAX_CHARS) return;
+    if (!v || v.length < 3 || v.length > maxChars) return;
     // OWNER-OCT-8 GUARD: NEVER inventory chat-tone / instruction residue ("Yes
     // Make sure it's cohesive...", "Use a energetic mood across every scene and
     // the narration.", assistant chat replies). These leaked verbatim into
@@ -2765,6 +2793,16 @@ export function buildComponentInventory(input: ComponentInventoryInput): string[
     // every visual prompt, so one word — "red" — could only ever block the render.
     // The same word now reaches the planner through buildStyleGuidance.
     if (isColourOnlyComponent(v)) return;
+    // A FORMAT ASK IS NOT COPY (owner, Dec 11): "No captions except for
+    // EmpireLaunchAi.com at the end of the video" is a rule about the video, not a
+    // line to speak. It used to survive as a component (welded onto her last sentence)
+    // and could be voiced.
+    if (isFormatAskText(v)) return;
+    // A COMPONENT IS NEVER HALF A CLIENT SENTENCE (owner, Dec 11 — run e23c62c9).
+    // "Save time and money." is a comma-cut of "Save time and money, get more done
+    // without doing a lot!"; the planner spoke the half. The whole sentence is
+    // carried below instead, so the fragment is refused here.
+    if (isFragmentOfClientSentence(v, clientSentences)) return;
     // CONTAINMENT DEDUPE (owner Nov 18): a candidate that is already INSIDE an
     // accepted item, or contains one, is the same statement. Keep the client's own
     // shortest form. This is what removes "This platform will be all you need"
@@ -2774,20 +2812,25 @@ export function buildComponentInventory(input: ComponentInventoryInput): string[
     const dup = out.findIndex(o => isSameStatement(o, v));
     if (dup !== -1) {
       if (out[dup].length <= v.length) return;
+      // Never swap her whole sentence for the half of it (owner, Dec 11): the shorter
+      // form only wins when it is not a fragment of a client sentence.
+      if (isFragmentOfClientSentence(v, clientSentences)) return;
       out[dup] = v;
       return;
     }
     out.push(v);
   };
-  // (a) Explicit components — highest priority, keep client's order.
-  for (const c of input.components ?? []) push(c);
+  // (a) Explicit components — highest priority, keep client's order. A whole
+  // sentence of hers is allowed its full length (never truncated to fit a cap).
+  for (const c of input.components ?? []) push(c, COMPONENT_SENTENCE_MAX_CHARS);
   // (b)+user text → canonical tokens (platform / color / price / CTA).
-  const userText = (input.conversation ?? [])
+  // EACH TURN IS ITS OWN TEXT (owner, Dec 11): joining her turns with a space welded
+  // her last sentence onto her answers ("…go to EmpireLaunchAI.com B No captions
+  // except…") into one fake 24-word "sentence".
+  const userTurns = (input.conversation ?? [])
     .filter(m => m?.role === 'user' && typeof m?.content === 'string')
-    .map(m => m.content)
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .map(m => String(m.content));
+  const userText = userTurns.join(' ').replace(/\s+/g, ' ').trim();
   const combined = `${input.cleanBrief ?? ''} ${userText}`;
   for (const p of PLATFORM_PATTERNS) if (p.re.test(combined)) push(p.name);
   for (const c of COLOR_WORDS) if (new RegExp(`\\b${c}\\b`, 'i').test(combined)) push(c);
@@ -2803,9 +2846,12 @@ export function buildComponentInventory(input: ComponentInventoryInput): string[
   const briefSource = (essence.internal || essence.degenerateFallback)
     ? finishedEssenceBrief(essence)
     : stripInstructionResidue(input.cleanBrief);
-  // (c2) user-turn chunks (carry the subject/concept itself) — residue-stripped.
-  for (const c of chunkText(briefSource)) push(c);
-  for (const c of chunkText(stripInstructionResidue(userText))) push(c);
+  // (c2) user-turn chunks (carry the subject/concept itself) — residue-stripped,
+  // ONE TURN AT A TIME so no two turns can be welded into one sentence.
+  for (const c of chunkText(briefSource)) push(c, COMPONENT_SENTENCE_MAX_CHARS);
+  for (const turn of userTurns) {
+    for (const c of chunkText(stripInstructionResidue(turn))) push(c, COMPONENT_SENTENCE_MAX_CHARS);
+  }
   // CREATIVE TRANSFORMATION (owner Sep 28): the conversation component inventory
   // must NEVER force INTERNAL talk-points into scenes ("need 5 client beta
   // testers", "5 compelling reasons", "CTA" as a label, "the making of") — those
@@ -4345,11 +4391,19 @@ export function resolveGateMissingComponents(input: {
   conversation?: Array<{ role?: string; content?: unknown }> | null;
   explicitComponents?: string[] | null;
   repairedPlaced?: string[] | null;
+  /** HER OWN WHOLE SENTENCES (owner, Dec 11 — run e23c62c9). A sentence of hers that
+   *  did not fit the length she chose is DROPPED WHOLE and named in
+   *  `metadata.clientCopy.dropped` — it is not a component we failed to place, so it
+   *  can never be the reason a video is refused. */
+  clientCopySentences?: string[] | null;
 }): string[] {
   const key = (c: unknown) => normalizeComponent(String(c ?? '')).toLowerCase();
   const repaired = new Set((input.repairedPlaced ?? []).map(key).filter(Boolean));
   const explicit = new Set((input.explicitComponents ?? []).map(key).filter(Boolean));
-  const framing = new Set(framingChunkTexts(input.cleanIdea, input.conversation).map(c => c.toLowerCase()));
+  const framing = new Set([
+    ...framingChunkTexts(input.cleanIdea, input.conversation).map(c => c.toLowerCase()),
+    ...(input.clientCopySentences ?? []).map(c => normalizeComponent(String(c ?? '')).toLowerCase()),
+  ]);
   return (input.missingComponents ?? [])
     .map(c => normalizeComponent(c))
     .filter(Boolean)
@@ -4369,17 +4423,14 @@ function framingChunkTexts(
   cleanIdea: string,
   conversation?: Array<{ role?: string; content?: unknown }> | null,
 ): string[] {
-  const userText = (conversation ?? [])
+  const userTurns = (conversation ?? [])
     .filter(m => m?.role === 'user' && typeof m?.content === 'string')
-    .map(m => String(m.content))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .map(m => stripInstructionResidue(String(m.content)));
   const essence = extractCreativeEssence(cleanIdea ?? '');
   const sources = [
     stripInstructionResidue(cleanIdea ?? ''),
     finishedEssenceBrief(essence),
-    stripInstructionResidue(userText),
+    ...userTurns,
   ];
   return sources.flatMap(s => chunkText(s)).filter(c => !isCanonicalStatedToken(c));
 }
@@ -4871,6 +4922,41 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       ? applySceneMotionFloor(timeExact, extractSoraBlockPrompts(generatedScript || {}, budget), budget)
       : timeExact;
     const planned = script;
+    // HER COPY IS SPOKEN IN WHOLE SENTENCES (owner, Dec 11 — run e23c62c9). The plan
+    // that spoke "IAre you sick and tired of paying for." / "Save time and money." /
+    // "…plus Go to…" was speaking the HALVES of her own sentences, because the
+    // inventory had cut them there. This pass schedules her WHOLE sentences, in her
+    // order, into the room each scene actually has, and NAMES what did not fit instead
+    // of halving it. A plan that already speaks whole sentences comes back untouched;
+    // a dictated opening / end-flash line is never rewritten. Zero LLM, zero paid calls.
+    let clientCopySentences: string[] = [];
+    let clientCopy: { spoken: string[]; dropped: string[]; rewrittenScenes: number[]; unassignedScenes: number[] } | null = null;
+    if (!input.script && !input.narrationScript) {
+      clientCopySentences = clientCopySentencesFor({ cleanBrief: cleanIdea, conversation: input.conversation });
+      if (clientCopySentences.length) {
+        const whole = enforceWholeClientSentences(planned, clientCopySentences, {
+          protect: [requested.dictatedOpening, requested.endFlash?.text],
+        });
+        if (whole.changedScenes.length) {
+          planned.splice(0, planned.length, ...whole.script);
+          trace(`client_copy_whole project=${projectId} scenes=[${whole.changedScenes.join(',')}] spoken=[${whole.spoken.join(' | ')}]`);
+        }
+        if (whole.dropped.length) {
+          trace(`client_copy_dropped project=${projectId} count=${whole.dropped.length} dropped=[${whole.dropped.join(' | ')}] — these do not fit ${duration}s and were dropped WHOLE, never halved`);
+        }
+        if (whole.unassignedScenes.length) {
+          trace(`client_copy_unassigned project=${projectId} scenes=[${whole.unassignedScenes.join(',')}] — nothing of hers fitted, the plan's own line stands`);
+        }
+        if (whole.triggered) {
+          clientCopy = {
+            spoken: whole.spoken,
+            dropped: whole.dropped,
+            rewrittenScenes: whole.changedScenes,
+            unassignedScenes: whole.unassignedScenes,
+          };
+        }
+      }
+    }
     // ── OWNER-SCRIPT NARRATION OVERRIDE (Render #5 prep — owner dictated the
     //    EXACT voiceover copy; carry an explicit faceless-approval
     //    `narrationScript`: her lines are spoken VERBATIM, F4's expected-set
@@ -5205,7 +5291,10 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       ? { script: planned, changedScenes: [] as number[], removed: [] as string[], keptScenes: [] as number[], identityScenes: [] as number[] }
       : sanitizePlanComponentSplices(planned, {
           phrases: [...inventory, ...f4SellingPoints],
-          protect: [requested.dictatedOpening, requested.endFlash?.text],
+          // A WHOLE SENTENCE OF HERS IS NOT A FRAGMENT TO TIDY (owner, Dec 11): the
+          // sanitiser exists to un-glue half a sentence from a line, so her complete
+          // sentences are protected alongside her dictated opening and end-flash line.
+          protect: [requested.dictatedOpening, requested.endFlash?.text, ...clientCopySentences],
           // Her own site/name is never a fragment to tidy away (owner, Dec 11).
           mustKeep: [...clientIdentity, requested.endFlash?.text],
         });
@@ -5342,6 +5431,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       conversation: input.conversation,
       explicitComponents: input.components,
       repairedPlaced: componentRepair.placed,
+      clientCopySentences,
     });
     // THE LADDER ITSELF IS THE SHARED MACHINERY (`retryThenAsk`): attempt the late
     // text-only repair pass, spend EXACTLY ONE retry placing it by the pipeline's own
@@ -5444,7 +5534,48 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       componentsFailure,
       missingComponents: qc.missingComponents,
     });
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(photoRepairs.length?{repairs:{photoUrlRefreshed:{count:photoRepairs.length,clientMessage:'The link to your uploaded photo had expired, so I refreshed it and used your photo.',detail:photoRepairs.map(r=>`${r.from} -> ${r.to}`).join(' | ')}}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    // WHAT SHE HEARS, AND WHAT DID NOT FIT (owner, Dec 11 — run e23c62c9). `spoken` is
+    // read back off the FINAL plan (a later pass can change a line), so the record can
+    // never contradict the delivered video. Every sentence of hers is either spoken or
+    // named in `dropped` — a line that did not fit is named, never silently lost.
+    const clientCopyMeta = clientCopy
+      ? (() => {
+          const spoken = clientCopySentences.filter((s) => planned.some((sc) => narrationSpeaksSentence(sc.narration, s)));
+          const dropped = clientCopySentences.filter((s) => !spoken.some((sp) => sentenceKey(sp) === sentenceKey(s)));
+          return {
+            sentences: clientCopySentences,
+            spoken,
+            dropped,
+            rewrittenScenes: clientCopy!.rewrittenScenes,
+            unassignedScenes: clientCopy!.unassignedScenes,
+          };
+        })()
+      : null;
+    const droppedClientCopy = clientCopyMeta?.dropped ?? [];
+    const repairsMeta: Record<string, unknown> = {
+      ...(photoRepairs.length
+        ? {
+            photoUrlRefreshed: {
+              count: photoRepairs.length,
+              clientMessage: 'The link to your uploaded photo had expired, so I refreshed it and used your photo.',
+              detail: photoRepairs.map(r => `${r.from} -> ${r.to}`).join(' | '),
+            },
+          }
+        : {}),
+      ...(droppedClientCopy.length
+        ? {
+            clientCopyDropped: {
+              count: droppedClientCopy.length,
+              clientMessage:
+                `Your video is ${duration} seconds, so not every line of your brief fits. ` +
+                `We kept your sentences whole, in the order you wrote them, and left out ${droppedClientCopy.length === 1 ? 'this line' : `these ${droppedClientCopy.length} lines`}: ` +
+                `${droppedClientCopy.map((d) => `\u201c${d}\u201d`).join(', ')}. Nothing was cut mid-sentence.`,
+              detail: droppedClientCopy.join(' | '),
+            },
+          }
+        : {}),
+    };
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:creation.status,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
