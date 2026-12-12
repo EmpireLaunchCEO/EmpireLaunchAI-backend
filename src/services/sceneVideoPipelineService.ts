@@ -12,6 +12,10 @@ import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulle
 // cut her sentences in half at commas and at 100 characters, and the planner spoke the
 // halves as whole lines. See clientCopySentences.ts.
 import { enforceWholeClientSentences, extractClientCopySentences, isClientAnswerInstruction, isFormatAskText, isFragmentOfClientSentence, narrationIsWholeSentences, narrationSpeaksSentence, sentenceKey, splitClientSentences, stripWeldPrefix } from './clientCopySentences.js';
+// HER OBVIOUS TYPOS ARE FIXED, AND SHE IS SHOWN THE FIX (owner decision, Dec 11 —
+// roadmap 108): the brief is corrected before the planner, so the corrected words are the
+// words previewed, spoken and captioned. See clientTypoPass.ts.
+import { correctClientTypos, correctClientTyposInTurns, dedupeTypoFixes, typoFixesNotice } from './clientTypoPass.js';
 import {
   veoVideoService,
   VEO_PROVIDER_TAG,
@@ -4714,7 +4718,12 @@ export class SceneVideoPipelineService {
     const projectId = uuidv4();
     // The consultant UI may send its transcript as `idea`; isolate the actual creative
     // brief before it reaches the planner or fallback arc.
-    const cleanIdea = normalizeVideoIdea(input.idea);
+    // HER OBVIOUS TYPOS ARE CORRECTED BEFORE ANYTHING READS THE BRIEF (owner decision,
+    // Dec 11 — roadmap 108): one deterministic dictionary pass over her own words, so the
+    // corrected words are the words previewed, spoken and captioned. Never a rewrite, and
+    // never her site or brand name.
+    const briefTypoPass = correctClientTypos(normalizeVideoIdea(input.idea));
+    const cleanIdea = briefTypoPass.text;
     // ── A REFUSAL IS A CONVERSATION (owner, 23 Nov) ────────────────────────────────
     // "if the preflight check didn't clear, then the AI should go back in the video chat
     //  and state what the issue with the video is ... and ask the client how it wants it
@@ -4764,6 +4773,16 @@ export class SceneVideoPipelineService {
       // the question and her answer reach them exactly as her own turns always have.
       input.conversation = chat.turns.filter((t) => t.kind !== 'brief').map((t) => ({ role: t.role, content: t.content }));
       trace(`video_chat project=${projectId} turns=${chat.turns.length} answered=${chat.answered} question=${chat.question ? 'asked' : 'none'}`);
+    }
+    // THE SAME PASS OVER HER CHAT TURNS: her copy reaches the planner and the caption
+    // path from the conversation as well as the brief, so a typo corrected in one and
+    // left in the other would ship a video that says both spellings. Our own turns are
+    // never touched — they are not her words.
+    const conversationTypoPass = correctClientTyposInTurns(input.conversation);
+    input.conversation = conversationTypoPass.turns;
+    const typoFixes = dedupeTypoFixes([...briefTypoPass.fixes, ...conversationTypoPass.fixes]);
+    if (typoFixes.length) {
+      trace(`typo_fixed project=${projectId} count=${typoFixes.length} fixes=[${typoFixes.map(f => `${f.from} -> ${f.to}`).join(' | ')}] — the corrected words are the words previewed, spoken and captioned`);
     }
     const chatSelections: VideoSelections = {
       duration: input.durationTarget,
@@ -5785,7 +5804,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       trace(`plan_only project=${projectId} scenes=${approvedPlan.lines.length} spoken=${approvedPlan.lines.filter((l) => l.line).length} dropped=${approvedPlan.dropped.length} hash=${approvedPlan.planHash.slice(0, 12)} — stored as a draft, nothing rendered, no quota spent`);
     }
     const storedStatus = approvedPlan ? 'draft' : creation.status;
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:storedStatus,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(approvedPlan?{approvedPlan}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:storedStatus,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:input.platforms||[],style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(approvedPlan?{approvedPlan}:{}),...(typoFixes.length?{typoFixes:{count:typoFixes.length,fixes:typoFixes,clientMessage:typoFixesNotice(typoFixes)}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
@@ -5912,6 +5931,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       droppedLines: Array.isArray(approved.dropped) ? approved.dropped : [],
       silentScenes: Array.isArray(approved.silentScenes) ? approved.silentScenes : [],
       endFlash: (approved.endFlash ?? null) as EndFlashSpec | null,
+      // THE CORRECTIONS SHE IS SHOWN: recorded on the row when the brief was planned,
+      // stated in the same chat turn as the lines they correct.
+      typoFixes: Array.isArray(meta.typoFixes?.fixes) ? meta.typoFixes.fixes : [],
     });
   }
 

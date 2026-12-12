@@ -55,7 +55,9 @@ const HER_CONVERSATION = [
   { role: 'user' as const, content: 'Black is fine' },
 ];
 
-/** Her eight sentences, whole, in her order — the stray welded "I" gone. */
+/** Her eight sentences, whole, in her order — the stray welded "I" gone, and "Joint
+ *  today" corrected to "Join today" by the typo pass (owner, Dec 11), which is the word
+ *  the preview shows and the voice will say. */
 const HER_EIGHT = [
   'Are you sick and tired of paying for credits to get 1 thing done?',
   'Spending hundreds to accomplish tasks.',
@@ -64,7 +66,7 @@ const HER_EIGHT = [
   'Pay a low monthly fee, type in what I want and the video is made.',
   'Edits- upload your video and it cuts the gaps and pauses!',
   'Save time and money, get more done without doing a lot!',
-  'Joint today- go to EmpireLaunchAI.com',
+  'Join today- go to EmpireLaunchAI.com',
 ];
 
 /** THE PLAN THAT RUN GOT — the same five scenes, the planner's own invented lines and
@@ -304,8 +306,23 @@ test('PHASE 1 — the plan call returns her eight lines, scene by scene, and cos
     for (const sentence of HER_EIGHT) assert.ok(accounted.has(sentence), `"${sentence}" is neither spoken nor named as dropped`);
     for (const dropped of preview.droppedLines) assert.ok(HER_EIGHT.includes(dropped), `dropped "${dropped}" is not one of her sentences`);
 
+    // THE BUTTON THE TURN NAMES IS THE GREEN ONE — the only control that renders.
+    assert.ok(
+      preview.chatMessage.trimEnd().endsWith('Press the green \u201cLooks right, make my video\u201d button and I will make exactly this.'),
+      `the turn must end by naming the green button: ${JSON.stringify(preview.chatMessage.slice(-140))}`,
+    );
+    assert.equal(preview.chatMessage.includes('Press Launch'), false, 'the turn must not name a button that renders nothing');
+
     // THE END CARD, exactly as it will flash.
     assert.equal(preview.endFlash?.text, 'EmpireLaunchAI.com', 'the end card must carry her site');
+
+    // HER TYPO IS CORRECTED, AND SHE IS SHOWN THE CORRECTION (owner, Dec 11): the brief
+    // she typed says "Joint today"; every line, the chat turn and the row carry "Join
+    // today", and her site is untouched.
+    assert.equal(preview.lines[preview.lines.length - 1], 'Join today- go to EmpireLaunchAI.com', 'her closing line must be corrected');
+    assert.equal(spokenText(preview.spokenLines).some((l) => l.includes('Joint today')), false, 'the typo must not be spoken');
+    assert.ok(preview.chatMessage.includes('\u201cJoint today\u201d is now \u201cJoin today\u201d'), 'the plan must state the correction');
+    assert.ok(preview.chatMessage.includes('Your site and brand name are untouched.'), 'and say her site was left alone');
 
     // THE CHAT TURN SHE READS says the same words, word for word.
     for (const l of preview.spokenLines.filter((x) => x.line)) {
@@ -336,6 +353,9 @@ test('PHASE 1 — the plan call returns her eight lines, scene by scene, and cos
     assert.equal(row!.status, 'draft', `a planned video is a draft, not a render: ${row!.status}`);
     assert.equal(row!.metadata.approvedPlan.planHash, preview.planHash, 'the stored fingerprint must be the previewed script');
     assert.deepEqual(row!.metadata.approvedPlan.lines, preview.spokenLines, 'the stored script must be the previewed script');
+    // EVERY FIX IS ON THE RECORD: a correction nobody can audit is a rewrite.
+    assert.deepEqual(row!.metadata.typoFixes.fixes, [{ from: 'Joint today', to: 'Join today' }], 'the correction must be recorded');
+    assert.equal(row!.metadata.typoFixes.count, 1);
   } finally {
     stubs.restore();
     db();

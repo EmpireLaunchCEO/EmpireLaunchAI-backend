@@ -21,6 +21,7 @@
  *      a comparison and not a promise.
  */
 import { createHash } from 'crypto';
+import { typoFixesNotice, type TypoFix } from './clientTypoPass.js';
 
 /** One spoken line of the video: the scene that says it, how long that scene is, and
  *  the exact string it speaks (empty string = the scene says nothing). */
@@ -115,11 +116,13 @@ export function previewChatMessage(input: {
   spokenLines: PlannedLine[];
   droppedLines: string[];
   endFlash: EndFlashSpec | null;
+  /** The obvious typos corrected in her copy before this plan, so the turn says so. */
+  typoFixes?: TypoFix[];
 }): string {
   const spoken = input.spokenLines.filter((l) => l.line);
   const silent = input.spokenLines.filter((l) => !l.line).map((l) => l.scene);
   const parts: string[] = [
-    `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press Launch.`,
+    `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press the green \u201cLooks right, make my video\u201d button.`,
     '',
   ];
   for (const l of spoken) parts.push(`Scene ${l.scene}: \u201c${l.line}\u201d`);
@@ -135,8 +138,16 @@ export function previewChatMessage(input: {
     parts.push('');
     parts.push(`The video ends with your site on screen: ${input.endFlash.text}`);
   }
+  // A CORRECTION SHE IS NOT TOLD ABOUT IS A CHANGE SHE DID NOT AGREE TO (owner, Dec 11):
+  // the typo pass names every word it fixed, right above the lines it fixed them in.
+  const typoNotice = typoFixesNotice(input.typoFixes ?? []);
+  if (typoNotice) {
+    parts.push('');
+    parts.push(typoNotice);
+  }
   parts.push('');
-  parts.push('Press Launch and I will make exactly this.');
+  // THE BUTTON IT NAMES IS THE GREEN ONE: the only control that starts a render.
+  parts.push('Press the green \u201cLooks right, make my video\u201d button and I will make exactly this.');
   return parts.join('\n');
 }
 
@@ -149,6 +160,7 @@ export function buildScriptPreview(input: {
   droppedLines: string[];
   silentScenes?: number[];
   endFlash: EndFlashSpec | null;
+  typoFixes?: TypoFix[];
 }): ScriptPreview {
   const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
   const silentScenes = input.silentScenes ?? spokenLines.filter((l) => !l.line).map((l) => l.scene);
@@ -169,6 +181,7 @@ export function buildScriptPreview(input: {
       spokenLines,
       droppedLines: input.droppedLines,
       endFlash: input.endFlash,
+      typoFixes: input.typoFixes ?? [],
     }),
   };
 }
