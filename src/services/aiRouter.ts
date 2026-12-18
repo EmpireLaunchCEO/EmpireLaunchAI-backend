@@ -1,6 +1,7 @@
 import { reasoningEngine, isPlannerTimeout } from './reasoningEngine.js';
 import { buildTransformationPlannerRule } from './creativeTransformation.js';
 import { editorConsultInstructions } from './editConsultantScope.js';
+import { buildCondenseSystemPrompt } from './condenseToFit.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -59,7 +60,7 @@ export interface RouterRequest {
    *  answered with a classification object and no plan — the exact silent bypass
    *  production hit on 2026-11-02. `purpose: 'planner'` gives that call the
    *  planner's own contract. Absent (every existing caller) = the router, unchanged. */
-  purpose?: 'router' | 'planner';
+  purpose?: 'router' | 'planner' | 'condense';
   /** WHICH CHAT IS ASKING (owner, Dec 2). 'editor' = the Edit box, where the
    *  only renderable picks are captions on/off, placement (top / bottom /
    *  spread, one place for the whole clip), face, colour, size and how much
@@ -127,10 +128,20 @@ export class AiRouterService {
     // model read, which is why it answered with a classification object instead of
     // a shot list. Consult/classify callers are untouched.
     const isPlanner = request.purpose === 'planner';
+    // CONDENSE-TO-FIT (owner, Dec 18): the editor that shortens HER OWN SCRIPT to fit the
+    // length she chose gets its own contract (buildCondenseSystemPrompt) — not the shot
+    // list planner's and not the router's classifier.
+    const isCondense = request.purpose === 'condense';
     const systemPrompt = isPlanner
       ? buildPlannerSystemPrompt()
-      : this.buildSystemPrompt(request.brandContext, request.mode, request.lockedFacts, request.actionHint, request.context === 'editor');
-    const userMessage = isPlanner ? this.buildPlannerUserMessage(request) : this.buildUserMessage(request);
+      : isCondense
+        ? buildCondenseSystemPrompt()
+        : this.buildSystemPrompt(request.brandContext, request.mode, request.lockedFacts, request.actionHint, request.context === 'editor');
+    const userMessage = isPlanner
+      ? this.buildPlannerUserMessage(request)
+      : isCondense
+        ? `${request.request}\n\nReturn ONLY the JSON described above — no markdown fences, no commentary.`
+        : this.buildUserMessage(request);
 
     try {
       const raw = await reasoningEngine.reason(`${systemPrompt}\n\n${userMessage}`, {

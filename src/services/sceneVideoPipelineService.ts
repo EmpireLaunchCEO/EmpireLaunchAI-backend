@@ -12,6 +12,7 @@ import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulle
 // cut her sentences in half at commas and at 100 characters, and the planner spoke the
 // halves as whole lines. See clientCopySentences.ts.
 import { enforceWholeClientSentences, extractClientCopySentences, isClientAnswerInstruction, isFormatAskText, isFragmentOfClientSentence, narrationIsWholeSentences, narrationSpeaksSentence, sentenceKey, splitClientSentences, stripWeldPrefix } from './clientCopySentences.js';
+import { condenseScriptToFit, condensedToFitNotice } from './condenseToFit.js';
 // HER OBVIOUS TYPOS ARE FIXED, AND SHE IS SHOWN THE FIX (owner decision, Dec 11 —
 // roadmap 108): the brief is corrected before the planner, so the corrected words are the
 // words previewed, spoken and captioned. See clientTypoPass.ts.
@@ -5092,6 +5093,10 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     let clientCopyIsHerScript = false;
     let clientCopySilentScenes: number[] = [];
     let clientCopyRemovedLines: Array<{ scene: number; narration: string }> = [];
+    /** Her copy that did not fit the whole-sentence pass — the trigger for CONDENSE TO FIT. */
+    let clientCopyDidNotFit = false;
+    /** The shortened script that passed the guards AND the quality pass, or null. */
+    let condensedFit: { lines: string[]; original: string[]; qualityVerdict?: string; attempts: number } | null = null;
     if (!input.script && !input.narrationScript) {
       clientCopySentences = clientCopySentencesFor({ cleanBrief: cleanIdea, conversation: input.conversation });
       if (clientCopySentences.length) {
@@ -5116,6 +5121,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         if (whole.dropped.length) {
           trace(`client_copy_dropped project=${projectId} count=${whole.dropped.length} dropped=[${whole.dropped.join(' | ')}] — these do not fit ${duration}s and were dropped WHOLE, never halved`);
         }
+        // HER COPY DOES NOT FIT THE LENGTH SHE PICKED (owner, Dec 18): the shorter script is
+        // written further down (CONDENSE TO FIT) instead of leaving her offer out.
+        if (whole.dropped.length || whole.silentScenes.length) clientCopyDidNotFit = true;
         if (whole.unassignedScenes.length) {
           trace(`client_copy_unassigned project=${projectId} scenes=[${whole.unassignedScenes.join(',')}] — nothing of hers fitted, the plan's own line stands`);
         }
@@ -5212,6 +5220,38 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         const resized = applySceneDurationOverrides(planned, sceneDurationOverrides, duration);
         planned.splice(0, planned.length, ...resized);
         trace(`scene_duration_override project=${projectId} before=[${before.join(',')}] after=[${resized.map(s => s.duration).join(',')}] delivered=${deliveredVideoDuration(resized)}`);
+      }
+    }
+    // ── CONDENSE TO FIT (owner, Dec 18 — CONDENSE-TO-FIT.md) ─────────────────────────
+    // Her copy is longer than the length she picked. Before this, the sentences that did
+    // not fit were DROPPED WHOLE — and on her own brief at 10s and 15s that dropped THE
+    // OFFER ("EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of
+    // your own videos."), so the video pitched the pain and the CTA and never said what she
+    // sells. Now the pipeline WRITES A SHORTER SCRIPT that keeps her hook, her offer and
+    // her closing line verbatim-last, invents nothing, and leaves no silent scene. One
+    // model call writes it, deterministic guards reject anything that invents or trails
+    // off, one quality pass judges it against her original, and ONLY a script that passes
+    // both is put in the plan. If nothing passes, her whole sentences stand exactly as
+    // before (dropped sentences named). The scene count and durations are NOT changed, so
+    // the exact time budget and the motion windows already elected above still hold.
+    if (mode === 'faceless' && !input.script && !input.narrationScript && clientCopyIsHerScript && clientCopyDidNotFit && clientCopySentences.length >= 2) {
+      const durations = planned.map((sc) => Number(sc.duration) || 0);
+      try {
+        const res = await condenseScriptToFit({
+          sentences: clientCopySentences,
+          durations,
+          durationSeconds: duration,
+          callModel: (request) => paidCall({ projectId, kind: 'planner' }, () => aiRouter.route({ userId: input.userId, request, mode: 'generate', purpose: 'condense' })),
+        });
+        if (res.ok && res.lines && res.lines.length === planned.length) {
+          condensedFit = { lines: res.lines.slice(), original: res.original.slice(), qualityVerdict: res.qualityVerdict, attempts: res.attempts };
+          planned.forEach((sc, i) => { sc.narration = res.lines![i] as string; });
+          trace(`condensed_to_fit project=${projectId} scenes=${res.lines.length} attempts=${res.attempts} verdict=${res.qualityVerdict} lines=[${res.lines.join(' | ')}] — her copy was longer than ${duration}s, so the script was shortened to fit; nothing invented`);
+        } else {
+          trace(`condensed_to_fit_failed project=${projectId} reason=${res.reason} failures=[${(res.failures || []).join('; ')}] — her whole sentences stand and what did not fit stays named`);
+        }
+      } catch (condErr: any) {
+        trace(`condensed_to_fit_error project=${projectId} error=${condErr?.message} — her whole sentences stand`);
       }
     }
     // F4 LAUNCH-GATE (task 40c58f6a): every relayed selling point from the FINISHED
@@ -5596,6 +5636,20 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // takes out is named, and every scene left silent is named, so the record can
     // never contradict the file. Zero LLM, zero paid calls.
     const applyClientCopyOnly = (where: string): void => {
+      // CONDENSED SCRIPT: the shortened lines ARE the script she will approve (owner, Dec
+      // 18). A sanitiser or repair pass that changed a line is undone here, and the change
+      // is named — her condensed line is never replaced by anything else.
+      if (condensedFit) {
+        planned.forEach((sc, i) => {
+          const want = condensedFit!.lines[i] ?? '';
+          const had = String(sc.narration ?? '').trim();
+          if (had !== want) {
+            trace(`condensed_line_restored project=${projectId} at=${where} scene=${sc.sceneNumber} had="${had}" want="${want}"`);
+            sc.narration = want;
+          }
+        });
+        return;
+      }
       if (!clientCopyIsHerScript || !clientCopySentences.length) return;
       const strict = enforceWholeClientSentences(planned, clientCopySentences, {
         protect: [requested.dictatedOpening, requested.endFlash?.text],
@@ -5749,13 +5803,23 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // named in `dropped` — a line that did not fit is named, never silently lost.
     const clientCopyMeta = clientCopy
       ? (() => {
-          const spoken = clientCopySentences.filter((s) => planned.some((sc) => narrationSpeaksSentence(sc.narration, s)));
-          const dropped = clientCopySentences.filter((s) => !spoken.some((sp) => sentenceKey(sp) === sentenceKey(s)));
+          // WHAT MAY BE SAID ON THIS VIDEO: her whole sentences, plus — when the script was
+          // shortened to fit — the condensed lines she is about to approve (owner, Dec 18).
+          const condensedSentences = condensedFit
+            ? [...clientCopySentences, ...condensedFit.lines.flatMap((l) => splitClientSentences(l))]
+            : null;
+          const accepted = condensedSentences ?? clientCopySentences;
+          const spoken = condensedFit
+            ? condensedFit.lines.slice()
+            : clientCopySentences.filter((s) => planned.some((sc) => narrationSpeaksSentence(sc.narration, s)));
+          const dropped = condensedFit
+            ? []
+            : clientCopySentences.filter((s) => !spoken.some((sp) => sentenceKey(sp) === sentenceKey(s)));
           // WHAT THE FILE WILL SAY, read back off the plan that is being persisted —
           // not off what the pass intended. Every non-empty line is one or more of her
-          // sentences, and every scene that says nothing is named (owner, Dec 11).
+          // sentences (or a condensed line), and every scene that says nothing is named.
           const lines = planned.map((sc) => ({ scene: sc.sceneNumber, narration: String(sc.narration ?? '').trim() }));
-          const notHers = lines.filter((l) => l.narration && !narrationIsWholeSentences(l.narration, clientCopySentences));
+          const notHers = lines.filter((l) => l.narration && !narrationIsWholeSentences(l.narration, accepted));
           return {
             sentences: clientCopySentences,
             spoken,
@@ -5765,6 +5829,18 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
             silentScenes: clientCopySilentScenes,
             removedLines: clientCopyRemovedLines.length ? clientCopyRemovedLines : undefined,
             notHers: notHers.length ? notHers : undefined,
+            ...(condensedFit
+              ? {
+                  condensed: {
+                    lines: condensedFit.lines.slice(),
+                    original: condensedFit.original.slice(),
+                    // the accepted set the render gate compares the spoken lines against
+                    sentences: condensedSentences,
+                    qualityVerdict: condensedFit.qualityVerdict,
+                    attempts: condensedFit.attempts,
+                  },
+                }
+              : {}),
           };
         })()
       : null;
@@ -5776,6 +5852,15 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
               count: photoRepairs.length,
               clientMessage: 'The link to your uploaded photo had expired, so I refreshed it and used your photo.',
               detail: photoRepairs.map(r => `${r.from} -> ${r.to}`).join(' | '),
+            },
+          }
+        : {}),
+      ...(condensedFit
+        ? {
+            condensedToFit: {
+              count: condensedFit.lines.length,
+              clientMessage: condensedToFitNotice(duration, condensedFit.lines, condensedFit.original),
+              detail: `condensed ${condensedFit.lines.length} scenes from ${condensedFit.original.length} sentences; verdict=${condensedFit.qualityVerdict}; attempts=${condensedFit.attempts}`,
             },
           }
         : {}),
@@ -5815,6 +5900,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
             dropped: clientCopyMeta?.dropped ?? [],
             silentScenes: clientCopySilentScenes.slice(),
             endFlash: (requested.endFlash ?? null) as EndFlashSpec | null,
+            ...(condensedFit
+              ? { condensed: { lines: condensedFit.lines.slice(), original: condensedFit.original.slice() } }
+              : {}),
             costUsd: 0,
             quotaConsumed: false,
           };
@@ -5951,6 +6039,11 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       droppedLines: Array.isArray(approved.dropped) ? approved.dropped : [],
       silentScenes: Array.isArray(approved.silentScenes) ? approved.silentScenes : [],
       endFlash: (approved.endFlash ?? null) as EndFlashSpec | null,
+      // CONDENSE TO FIT (owner, Dec 18): the preview says it shortened her script and shows
+      // her original wording beside it.
+      condensed: approved.condensed && Array.isArray(approved.condensed.lines)
+        ? { lines: approved.condensed.lines as string[], original: Array.isArray(approved.condensed.original) ? approved.condensed.original as string[] : (Array.isArray(approved.sentences) ? approved.sentences : []) }
+        : null,
       // THE CORRECTIONS SHE IS SHOWN: recorded on the row when the brief was planned,
       // stated in the same chat turn as the lines they correct.
       typoFixes: Array.isArray(meta.typoFixes?.fixes) ? meta.typoFixes.fixes : [],
@@ -6785,9 +6878,13 @@ if (!skipGeneration) {
           // the planner was entitled to write the narration and there is nothing to
           // compare (rule 11 — never refuse a video for obeying the brief).
           scriptNarration: complete.map((s: any) => ({ sceneNumber: Number(s.sceneNumber), narration: String(s.narration ?? '') })),
-          clientSentences: Array.isArray((pmeta as any)?.clientCopy?.sentences)
-            ? ((pmeta as any).clientCopy.sentences as string[])
-            : null,
+          // A CONDENSED SCRIPT'S ACCEPTED SET IS HER SENTENCES PLUS THE CONDENSED LINES
+          // SHE APPROVED (owner, Dec 18) — the gate still refuses any line that is neither.
+          clientSentences: Array.isArray((pmeta as any)?.clientCopy?.condensed?.sentences)
+            ? ((pmeta as any).clientCopy.condensed.sentences as string[])
+            : Array.isArray((pmeta as any)?.clientCopy?.sentences)
+              ? ((pmeta as any).clientCopy.sentences as string[])
+              : null,
           hooks: {
             // The ONE delivered-length fit, re-used as the length ladder's first step.
             fitLength: async (file: string, seconds: number) => {

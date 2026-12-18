@@ -53,6 +53,10 @@ export interface ScriptPreview {
   silentScenes: number[];
   /** The end card, exactly as it will flash. */
   endFlash: EndFlashSpec | null;
+  /** Set when her copy was longer than the length she chose and the script was
+   *  SHORTENED to fit (owner, Dec 18): the shortened lines, and her original wording
+   *  beside them so she can compare. Absent when nothing was shortened. */
+  condensed?: { lines: string[]; original: string[] } | null;
   /** A plan costs the client nothing: no image, voice or Veo call, no quota. */
   costUsd: 0;
   quotaConsumed: false;
@@ -116,18 +120,32 @@ export function previewChatMessage(input: {
   spokenLines: PlannedLine[];
   droppedLines: string[];
   endFlash: EndFlashSpec | null;
+  /** Set when her copy was shortened to fit: her original wording, shown beside it. */
+  condensed?: { lines: string[]; original: string[] } | null;
   /** The obvious typos corrected in her copy before this plan, so the turn says so. */
   typoFixes?: TypoFix[];
 }): string {
   // ONE LIST, IN SCENE ORDER: a silent scene is named WHERE IT HAPPENS, never appended
   // after the last spoken scene (the listing used to read Scene 1, 2, 3, 5, then 4).
   const ordered = input.spokenLines.slice().sort((a, b) => Number(a.scene) - Number(b.scene));
+  const condensedOriginal = input.condensed && input.condensed.lines.length
+    ? (input.condensed.original.length ? input.condensed.original : input.condensed.lines)
+    : [];
+  const condensed = condensedOriginal.length > 0;
   const parts: string[] = [
-    `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press the green \u201cLooks right, make my video\u201d button.`,
+    condensed
+      ? `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Your copy was longer than ${input.durationSeconds} seconds, so I shortened the script to fit: your hook, your offer and your closing line are all still in it, and nothing was added that you did not say. Nothing is made until you press the green \u201cLooks right, make my video\u201d button.`
+      : `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press the green \u201cLooks right, make my video\u201d button.`,
     '',
   ];
   for (const l of ordered) {
     parts.push(l.line ? `Scene ${l.scene}: \u201c${l.line}\u201d` : `Scene ${l.scene}: (no words)`);
+  }
+  if (condensed) {
+    // HER ORIGINAL WORDING, BESIDE THE SHORTENED LINES, SO SHE CAN COMPARE (owner, Dec 18).
+    parts.push('');
+    parts.push('Your original wording, for comparison:');
+    for (const o of condensedOriginal) parts.push(`\u201c${o}\u201d`);
   }
   if (input.droppedLines.length) {
     parts.push('');
@@ -162,6 +180,7 @@ export function buildScriptPreview(input: {
   droppedLines: string[];
   silentScenes?: number[];
   endFlash: EndFlashSpec | null;
+  condensed?: { lines: string[]; original: string[] } | null;
   typoFixes?: TypoFix[];
 }): ScriptPreview {
   const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
@@ -175,6 +194,9 @@ export function buildScriptPreview(input: {
     droppedLines: input.droppedLines.slice(),
     silentScenes: silentScenes.slice(),
     endFlash: input.endFlash,
+    ...(input.condensed && input.condensed.lines.length
+      ? { condensed: { lines: input.condensed.lines.slice(), original: input.condensed.original.slice() } }
+      : {}),
     costUsd: 0,
     quotaConsumed: false,
     planHash: planHash(spokenLines),
@@ -183,6 +205,7 @@ export function buildScriptPreview(input: {
       spokenLines,
       droppedLines: input.droppedLines,
       endFlash: input.endFlash,
+      condensed: input.condensed ?? null,
       typoFixes: input.typoFixes ?? [],
     }),
   };
