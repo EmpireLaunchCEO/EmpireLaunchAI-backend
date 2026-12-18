@@ -113,6 +113,30 @@ export function approvedPlanDiffers(approved: PlannedLine[], current: PlannedLin
   return null;
 }
 
+/** Her words as one comparable string: trimmed, inner whitespace collapsed, case kept. */
+function comparableWords(lines: string[]): string {
+  return lines
+    .map((l) => String(l ?? '').trim().replace(/\s+/g, ' '))
+    .filter((l) => l.length > 0)
+    .join(' ');
+}
+
+/** Did the condense pass actually change her words? A condense that hands back her
+ *  own lines (the live 30s run: 5 spoken lines byte-identical to her 5 originals)
+ *  shortened NOTHING — so the preview must not claim it did and must not print a
+ *  comparison of her wording against itself. */
+export function condensedChangedHerWords(
+  condensed?: { lines: string[]; original: string[] } | null,
+): boolean {
+  if (!condensed || !Array.isArray(condensed.lines) || !condensed.lines.length) return false;
+  const original = Array.isArray(condensed.original) && condensed.original.length
+    ? condensed.original
+    : condensed.lines;
+  const spoken = comparableWords(condensed.lines);
+  if (!spoken) return false;
+  return spoken !== comparableWords(original);
+}
+
 /** The chat turn she reads. Built from the SAME lines array as the preview, so the
  *  message and the script cannot drift. */
 export function previewChatMessage(input: {
@@ -128,8 +152,11 @@ export function previewChatMessage(input: {
   // ONE LIST, IN SCENE ORDER: a silent scene is named WHERE IT HAPPENS, never appended
   // after the last spoken scene (the listing used to read Scene 1, 2, 3, 5, then 4).
   const ordered = input.spokenLines.slice().sort((a, b) => Number(a.scene) - Number(b.scene));
-  const condensedOriginal = input.condensed && input.condensed.lines.length
-    ? (input.condensed.original.length ? input.condensed.original : input.condensed.lines)
+  // NOTHING SHORTENED, NOTHING SAID ABOUT SHORTENING (Dec 18): both the "I shortened
+  // the script to fit" sentence and the comparison block appear ONLY when the spoken
+  // lines actually differ from her original wording.
+  const condensedOriginal = condensedChangedHerWords(input.condensed)
+    ? input.condensed!.original.slice()
     : [];
   const condensed = condensedOriginal.length > 0;
   const parts: string[] = [
@@ -194,8 +221,8 @@ export function buildScriptPreview(input: {
     droppedLines: input.droppedLines.slice(),
     silentScenes: silentScenes.slice(),
     endFlash: input.endFlash,
-    ...(input.condensed && input.condensed.lines.length
-      ? { condensed: { lines: input.condensed.lines.slice(), original: input.condensed.original.slice() } }
+    ...(condensedChangedHerWords(input.condensed)
+      ? { condensed: { lines: input.condensed!.lines.slice(), original: input.condensed!.original.slice() } }
       : {}),
     costUsd: 0,
     quotaConsumed: false,
