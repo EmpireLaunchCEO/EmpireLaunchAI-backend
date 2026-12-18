@@ -56,7 +56,7 @@ export interface ScriptPreview {
   /** Set when her copy was longer than the length she chose and the script was
    *  SHORTENED to fit (owner, Dec 18): the shortened lines, and her original wording
    *  beside them so she can compare. Absent when nothing was shortened. */
-  condensed?: { lines: string[]; original: string[] } | null;
+  condensed?: { lines: string[]; original: string[]; trimmed?: Array<{ scene: number; removed: string }> } | null;
   /** A plan costs the client nothing: no image, voice or Veo call, no quota. */
   costUsd: 0;
   quotaConsumed: false;
@@ -145,7 +145,7 @@ export function previewChatMessage(input: {
   droppedLines: string[];
   endFlash: EndFlashSpec | null;
   /** Set when her copy was shortened to fit: her original wording, shown beside it. */
-  condensed?: { lines: string[]; original: string[] } | null;
+  condensed?: { lines: string[]; original: string[]; trimmed?: Array<{ scene: number; removed: string }> } | null;
   /** The obvious typos corrected in her copy before this plan, so the turn says so. */
   typoFixes?: TypoFix[];
 }): string {
@@ -173,6 +173,14 @@ export function previewChatMessage(input: {
     parts.push('');
     parts.push('Your original wording, for comparison:');
     for (const o of condensedOriginal) parts.push(`\u201c${o}\u201d`);
+    // A CLAUSE CUT AT A COMMA IS NAMED, NEVER SILENT (Dec 18 — the 10s trim).
+    const trimmed = Array.isArray(input.condensed?.trimmed) ? input.condensed!.trimmed! : [];
+    if (trimmed.length) {
+      parts.push('');
+      parts.push(
+        `To fit, I cut the end of ${trimmed.map((t) => `scene ${t.scene} at a comma: \u201c${t.removed}\u201d`).join(', ')}.`,
+      );
+    }
   }
   if (input.droppedLines.length) {
     parts.push('');
@@ -207,7 +215,7 @@ export function buildScriptPreview(input: {
   droppedLines: string[];
   silentScenes?: number[];
   endFlash: EndFlashSpec | null;
-  condensed?: { lines: string[]; original: string[] } | null;
+  condensed?: { lines: string[]; original: string[]; trimmed?: Array<{ scene: number; removed: string }> } | null;
   typoFixes?: TypoFix[];
 }): ScriptPreview {
   const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
@@ -222,7 +230,7 @@ export function buildScriptPreview(input: {
     silentScenes: silentScenes.slice(),
     endFlash: input.endFlash,
     ...(condensedChangedHerWords(input.condensed)
-      ? { condensed: { lines: input.condensed!.lines.slice(), original: input.condensed!.original.slice() } }
+      ? { condensed: { lines: input.condensed!.lines.slice(), original: input.condensed!.original.slice(), ...(input.condensed!.trimmed?.length ? { trimmed: input.condensed!.trimmed } : {}) } }
       : {}),
     costUsd: 0,
     quotaConsumed: false,
