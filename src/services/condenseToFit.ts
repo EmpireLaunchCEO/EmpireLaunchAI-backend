@@ -43,6 +43,9 @@ import { extractClientIdentity } from './requestedVisuals.js';
 /** The same speaking rate the whole-sentence fit uses (clientCopySentences.ts). */
 export const CONDENSE_WORDS_PER_SEC = 3;
 
+/** How many times a guard-breaking rewrite is sent back to the editor with its failures. */
+export const MAX_CONDENSE_REPAIRS = 2;
+
 const STOPWORDS = new Set([
   'a', 'an', 'the', 'and', 'or', 'but', 'so', 'if', 'then', 'than', 'that', 'this', 'these',
   'those', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does', 'did',
@@ -63,6 +66,42 @@ const TRAILING_FRAGMENT_WORDS = new Set([
   'after', 'before', 'under', 'between', 'through', 'your', 'my', 'our', 'their', 'his',
   'her', 'its', "it's", 'plus', 'also', 'very', 'just', 'like', 'per', 'via', 'vs',
 ]);
+
+/**
+ * "…doing that." IS A COMPLETE SENTENCE (Dec 18). A closing "that"/"this" is only a
+ * dangling determiner or conjunction after a noun or a reporting verb ("the video
+ * that", "I think that"); after an object-taking verb it is the object of the sentence
+ * ("You can spend hundreds doing that."). Reporting verbs stay on the fragment list.
+ */
+const REPORTING_VERBS = new Set([
+  'think', 'thinks', 'thought', 'believe', 'believes', 'believed', 'say', 'says', 'said',
+  'mean', 'means', 'meant', 'feel', 'feels', 'felt', 'hope', 'hopes', 'hoped', 'wish',
+  'wishes', 'wished', 'suppose', 'supposes', 'supposed', 'guess', 'guesses', 'guessed',
+  'assume', 'assumes', 'assumed', 'ensure', 'ensures', 'ensured', 'suggest', 'suggests',
+  'suggested', 'pretend', 'pretends', 'pretended',
+]);
+const OBJECT_TAKING_VERBS = new Set([
+  'do', 'does', 'did', 'done', 'doing', 'want', 'wants', 'wanted', 'need', 'needs',
+  'needed', 'like', 'likes', 'liked', 'love', 'loves', 'loved', 'hate', 'hates', 'hated',
+  'get', 'gets', 'got', 'gotten', 'getting', 'have', 'has', 'had', 'having', 'make',
+  'makes', 'made', 'making', 'buy', 'buys', 'bought', 'try', 'tries', 'tried', 'use',
+  'uses', 'used', 'using', 'keep', 'keeps', 'kept', 'find', 'finds', 'found', 'spend',
+  'spends', 'spent', 'spending', 'take', 'takes', 'took', 'taken', 'pay', 'pays', 'paid',
+  'paying', 'give', 'gives', 'gave', 'given', 'show', 'shows', 'showed', 'tell', 'tells',
+  'told', 'watch', 'watches', 'watched', 'avoid', 'avoids', 'avoided', 'fix', 'fixes',
+  'fixed', 'start', 'starts', 'started', 'stop', 'stops', 'stopped', 'handle', 'handles',
+  'handled', 'run', 'runs', 'ran', 'sell', 'sells', 'sold', 'offer', 'offers', 'offered',
+  'know', 'knows', 'knew', 'known', 'see', 'sees', 'saw', 'seen', 'notice', 'notices',
+  'noticed', 'expect', 'expects', 'expected', 'achieve', 'achieves', 'achieved',
+]);
+
+/** Does a closing "that"/"this" stand as the object of the verb before it? */
+function endsAsPronounObject(prevWord: string): boolean {
+  const w = String(prevWord ?? '').toLowerCase().replace(/[^a-z']/g, '');
+  if (!w || REPORTING_VERBS.has(w)) return false;
+  if (OBJECT_TAKING_VERBS.has(w)) return true;
+  return w.length >= 5 && /(ing|ed)$/.test(w); // "doing", "wanted", "accomplished"
+}
 
 const NUMBER_WORDS: Record<string, string> = {
   zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7',
@@ -245,8 +284,15 @@ export function condenseGuards(input: {
       if (words < 2) { failures.push(`scene ${i + 1} is a fragment, not a sentence: "${s}"`); continue; }
       if (!/[.!?]$/.test(s)) failures.push(`scene ${i + 1} is not a complete sentence (no full stop): "${s}"`);
       if (!/^[A-Z0-9"'\u201c\u2018(]/.test(s)) failures.push(`scene ${i + 1} starts mid-sentence: "${s}"`);
-      const lastWord = s.replace(/[.!?,;:"'\u201d\u2019)\]]+$/, '').split(/\s+/).pop()?.toLowerCase() ?? '';
-      if (TRAILING_FRAGMENT_WORDS.has(lastWord)) failures.push(`scene ${i + 1} trails off on "${lastWord}": "${s}"`);
+      const endTokens = s.replace(/[.!?,;:"'\u201d\u2019)\]]+$/, '').split(/\s+/);
+      const lastWord = endTokens[endTokens.length - 1]?.toLowerCase() ?? '';
+      const prevWord = endTokens[endTokens.length - 2] ?? '';
+      // "…doing that." is a complete sentence — a closing that/this after a verb that
+      // takes an object is the object, not a trailing fragment (Dec 18).
+      const pronounObject = (lastWord === 'that' || lastWord === 'this') && endsAsPronounObject(prevWord);
+      if (TRAILING_FRAGMENT_WORDS.has(lastWord) && !pronounObject) {
+        failures.push(`scene ${i + 1} trails off on "${lastWord}": "${s}"`);
+      }
     }
   });
 
@@ -360,6 +406,37 @@ If not: rewrite it better — exactly ${input.lines.length} lines, each within i
 Return ONLY that JSON — no markdown fences, no commentary.`;
 }
 
+/** THE REPAIR: the guarded lines that were rejected, and every rule they broke. */
+export function buildCondenseRepairRequest(input: {
+  sentences: string[];
+  lines: string[];
+  failures: string[];
+  durations: number[];
+  durationSeconds: number;
+  wordsPerSec?: number;
+}): string {
+  const rooms = sceneWordRooms(input.durations, input.wordsPerSec);
+  const ctaIdx = closingCtaIndex(input.sentences);
+  const cta = ctaIdx !== undefined ? input.sentences[ctaIdx] : undefined;
+  const offers = offerSentences(input.sentences, ctaIdx);
+  return `FIX A REJECTED SHORT SCRIPT. Your lines broke the rules below — repair them.
+
+Her own copy, sentence by sentence — the ONLY material you may use:
+${input.sentences.map((s, i) => `${i + 1}. ${s}`).join('\n')}
+${cta ? `\nHER CLOSING LINE (must be the LAST line, exactly as she wrote it, character for character): "${cta}"` : ''}
+${offers.length ? `\nHER OFFER (must stay in the script — shorten the wording if you must, keep every fact and number): ${offers.map((o) => `"${o}"`).join(' ')}` : ''}
+
+The rejected script for a ${input.durationSeconds}-second video:
+${input.lines.map((l, i) => `${i + 1}. "${l}"`).join('\n')}
+
+WHY IT WAS REJECTED (fix every one):
+- ${input.failures.join('\n- ')}
+
+Rewrite it so EVERY rule holds: exactly ${input.durations.length} lines, one per scene, each within its scene's word limit (${input.durations.map((d, i) => `scene ${i + 1}: ${d}s / at most ${rooms[i]} words`).join(', ')}), her closing line last and exact, her hook first and her offer in, nothing invented, her order and her voice kept, every line a complete natural sentence a person would say out loud (no trailing fragment, no ellipsis, no dash-welded sentences).
+
+Return ONLY: {"script":{"lines":["…","…"]}}`;
+}
+
 export interface CondenseResult {
   ok: boolean;
   lines?: string[];
@@ -374,7 +451,8 @@ export interface CondenseResult {
  * WRITE THE SHORT SCRIPT, GUARD IT, JUDGE IT, AND ONLY THEN HAND IT BACK.
  * `callModel(request)` returns whatever the router returned (its `.script` payload).
  * At most two writing attempts (the first, plus one rewrite naming what a guard broke),
- * then ONE quality pass that may rewrite it once. Zero media calls.
+ * then ONE quality pass that may rewrite it once — and a rewrite that breaks a guard is
+ * sent back with its failures for repair (MAX_CONDENSE_REPAIRS) before giving up. Zero media calls.
  */
 export async function condenseScriptToFit(input: {
   sentences: string[];
@@ -418,11 +496,32 @@ export async function condenseScriptToFit(input: {
     verdict = v.verdict;
     if (v.verdict === 'rewrite') {
       if (!v.lines) return { ok: false, original, attempts, reason: 'the quality pass asked for a rewrite and returned no lines', failures };
-      const g = guard(v.lines);
-      if (!g.ok) {
-        return { ok: false, original, attempts, qualityVerdict: 'rewrite', reason: 'the quality pass rewrite broke a guard', failures: g.failures };
+      let candidate = v.lines;
+      let g = guard(candidate);
+      // A REWRITE THAT BREAKS A GUARD IS REPAIRED, NOT THROWN AWAY (Dec 18). The failures
+      // are fed back to the editor, which rewrites the offending lines — up to
+      // MAX_CONDENSE_REPAIRS times — before the shortening is given up on.
+      for (let r = 0; r < MAX_CONDENSE_REPAIRS && !g.ok; r++) {
+        attempts += 1;
+        let reply: any;
+        try {
+          reply = await input.callModel(buildCondenseRepairRequest({
+            sentences: original, lines: candidate, failures: g.failures,
+            durations: input.durations, durationSeconds: input.durationSeconds, wordsPerSec: input.wordsPerSec,
+          }));
+        } catch (e: any) {
+          return { ok: false, original, attempts, qualityVerdict: 'rewrite', reason: `the repair call failed: ${e?.message || e}`, failures: g.failures };
+        }
+        const fixed = parseCondenseLines(reply);
+        if (!fixed) continue; // no lines back — the next repair names the same failures again
+        candidate = fixed;
+        g = guard(candidate);
       }
-      lines = v.lines;
+      if (!g.ok) {
+        return { ok: false, original, attempts, qualityVerdict: 'rewrite', reason: 'the quality pass rewrite broke a guard and the repair did not fix it', failures: g.failures };
+      }
+      failures = [];
+      lines = candidate;
     }
   } catch (e: any) {
     return { ok: false, original, attempts, reason: `the quality pass failed: ${e?.message || e}`, failures };
