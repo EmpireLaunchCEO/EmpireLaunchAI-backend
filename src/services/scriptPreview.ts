@@ -119,14 +119,16 @@ export function previewChatMessage(input: {
   /** The obvious typos corrected in her copy before this plan, so the turn says so. */
   typoFixes?: TypoFix[];
 }): string {
-  const spoken = input.spokenLines.filter((l) => l.line);
-  const silent = input.spokenLines.filter((l) => !l.line).map((l) => l.scene);
+  // ONE LIST, IN SCENE ORDER: a silent scene is named WHERE IT HAPPENS, never appended
+  // after the last spoken scene (the listing used to read Scene 1, 2, 3, 5, then 4).
+  const ordered = input.spokenLines.slice().sort((a, b) => Number(a.scene) - Number(b.scene));
   const parts: string[] = [
     `Here is exactly what your ${input.durationSeconds} second video will say, scene by scene. Nothing is made until you press the green \u201cLooks right, make my video\u201d button.`,
     '',
   ];
-  for (const l of spoken) parts.push(`Scene ${l.scene}: \u201c${l.line}\u201d`);
-  for (const scene of silent) parts.push(`Scene ${scene}: (no words)`);
+  for (const l of ordered) {
+    parts.push(l.line ? `Scene ${l.scene}: \u201c${l.line}\u201d` : `Scene ${l.scene}: (no words)`);
+  }
   if (input.droppedLines.length) {
     parts.push('');
     parts.push(

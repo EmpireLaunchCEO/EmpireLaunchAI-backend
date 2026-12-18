@@ -5083,8 +5083,16 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     if (!input.script && !input.narrationScript) {
       clientCopySentences = clientCopySentencesFor({ cleanBrief: cleanIdea, conversation: input.conversation });
       if (clientCopySentences.length) {
+        // FACELESS ONLY: her copy IS the script, so the whole-sentence pass runs STRICT
+        // and UNCONDITIONALLY — it does not wait for the plan to be "derived" from her
+        // copy. A plan whose every line is the planner's own (no overlap with her copy)
+        // used to return triggered:false, so clientCopyIsHerScript stayed false and the
+        // strict pass never ran — the planner's lines were spoken. Scene keeps the
+        // derived/triggered gate exactly as it was.
+        const herScriptUnconditional = mode === 'faceless';
         const whole = enforceWholeClientSentences(planned, clientCopySentences, {
           protect: [requested.dictatedOpening, requested.endFlash?.text],
+          ...(herScriptUnconditional ? { strict: true } : {}),
         });
         if (whole.changedScenes.length) {
           planned.splice(0, planned.length, ...whole.script);
@@ -5099,7 +5107,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         if (whole.unassignedScenes.length) {
           trace(`client_copy_unassigned project=${projectId} scenes=[${whole.unassignedScenes.join(',')}] — nothing of hers fitted, the plan's own line stands`);
         }
-        if (whole.triggered) {
+        if (whole.triggered || herScriptUnconditional) {
           clientCopyIsHerScript = true;
           clientCopy = {
             spoken: whole.spoken,
