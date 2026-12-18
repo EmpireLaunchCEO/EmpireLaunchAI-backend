@@ -1200,6 +1200,19 @@ router.post('/video-project', mobileAuth, async (req: Request, res: Response) =>
     if (!Number.isFinite(durationTarget) || durationTarget < 1 || durationTarget > MAX_SCENE_DURATION) {
       return res.status(400).json({ status: 'error', error: `duration must be between 1 and ${MAX_SCENE_DURATION} seconds (3 minutes)` });
     }
+    // THE ENGINE MODE (wiring fix, Dec 18): this route never forwarded `mode`, so
+    // createProject defaulted every request to 'scene' and the Faceless strict pass
+    // (her whole sentences only, mode==='faceless') never ran on the real chat path.
+    // Accepts ONLY 'faceless' | 'scene'; absent = 'scene' so existing callers are
+    // unchanged. Anything else is a readable 400 and nothing is created.
+    let projectMode: 'faceless' | 'scene' = 'scene';
+    if (req.body.mode !== undefined && req.body.mode !== null && String(req.body.mode).trim() !== '') {
+      const m = String(req.body.mode).trim().toLowerCase();
+      if (m !== 'faceless' && m !== 'scene') {
+        return res.status(400).json({ status: 'error', error: `Invalid mode "${req.body.mode}". Allowed: faceless, scene` });
+      }
+      projectMode = m;
+    }
     // Shared voiceover controls (same options as Customize Video) + screenshot source images.
     // voice:'none' = NO voiceover mode: persists as metadata.voice so processScene
     // skips GPT-Audio narration → silent final MP4 (never silently dropped).
@@ -1264,6 +1277,8 @@ router.post('/video-project', mobileAuth, async (req: Request, res: Response) =>
       style,
       durationTarget,
       script,
+      // THE MODE THE REQUEST ASKED FOR — absent = 'scene' (see the parse above).
+      mode: projectMode,
       voice,
       voiceId: voiceChoice.voice,
       tone,

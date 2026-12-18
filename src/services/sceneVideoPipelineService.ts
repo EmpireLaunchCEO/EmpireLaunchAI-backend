@@ -128,6 +128,18 @@ export interface SoraSpan {
   /** Consolidated continuous-take prompt: all span beats IN ORDER + the block prompt. */
   prompt: string;
 }
+/** THE ENGINE MODE a project request resolves to — 'faceless' or 'scene'; anything
+ *  absent/unknown is 'scene'. ONE place: the route forwards `mode` into projectInput,
+ *  and this decides what it means (wiring fix, Dec 18). */
+export function resolveProjectMode(mode: unknown): 'faceless' | 'scene' {
+  return mode === 'faceless' ? 'faceless' : 'scene';
+}
+/** The whole-sentence copy pass options for this mode. FACELESS ONLY: her copy IS the
+ *  script, so the pass runs STRICT and unconditionally — a scene says one of her whole
+ *  sentences or nothing (owner, Dec 11). Scene keeps the derived/triggered gate. */
+export function clientCopyPassOptions(mode: 'faceless' | 'scene'): { strict?: true } {
+  return mode === 'faceless' ? { strict: true } : {};
+}
 export interface VideoProjectInput { userId: string; title: string; idea: string; platforms?: string[]; style?: string; durationTarget?: number; script?: any; voice?: 'female' | 'male' | 'none'; tone?: 'enthusiastic' | 'calm' | 'serious' | 'warm' | 'auto'; voiceId?: GptAudioVoice; mood?: string; sourceImages?: string[]; mode?: 'scene' | 'faceless'; conversation?: ConversationTurn[]; components?: string[]; narrationScript?: string[]; sourceImagePlacement?: SourceImagePlacement | Record<string, unknown> | string;
   /** RENDER #7 OVERLAYS (owner ADJUST #2 — OPT-IN, default OFF): on-screen bullet
    *  lines per scene + persistent bottom-bar text, drawn at ASSEMBLY only (never
@@ -4707,7 +4719,7 @@ export class SceneVideoPipelineService {
     // is unaffected, and owner accounts are unaffected. A request that omits
     // `mode` renders as Scene, so an omitted mode is refused too, not defaulted
     // into a paid Scene render.
-    const mode: 'faceless' | 'scene' = input.mode === 'faceless' ? 'faceless' : 'scene';
+    const mode: 'faceless' | 'scene' = resolveProjectMode(input.mode);
     // Only a Scene request is checked, so a Faceless render never pays for this
     // lookup. The decision itself is the pure rule in sceneAccess.
     const sceneAllowed = mode === 'scene' ? await isSceneAllowedForUser(input.userId) : true;
@@ -5092,7 +5104,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         const herScriptUnconditional = mode === 'faceless';
         const whole = enforceWholeClientSentences(planned, clientCopySentences, {
           protect: [requested.dictatedOpening, requested.endFlash?.text],
-          ...(herScriptUnconditional ? { strict: true } : {}),
+          ...clientCopyPassOptions(mode),
         });
         if (whole.changedScenes.length) {
           planned.splice(0, planned.length, ...whole.script);
