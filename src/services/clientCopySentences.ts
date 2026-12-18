@@ -355,6 +355,25 @@ export function closingCtaIndex(
   return undefined;
 }
 
+/** A sentence that states what she SELLS: a number, or one of these. */
+export const OFFER_RE = /\b(gives?|gives you|plus|unlimited|includes?|comes with|a month|per month|a week|per week|every month|every week|each month|for \$|costs?|price|plan|faceless|edits?)\b/i;
+
+/** A figure inside a sentence — digits or a number word ("60", "sixty"). */
+const OFFER_NUMBER_RE = /\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|dozen|half)\b/i;
+
+/** HER OFFER — the sentence that says what she sells — or undefined. Never her
+ *  opening and never her closing CTA; the sentence carrying a number (a count, a
+ *  price) is preferred over one that only carries an offer word. Pure. */
+export function primaryOfferIndex(sentences: string[], ctaIdx?: number): number | undefined {
+  const clean = (sentences ?? []).filter((s) => sentenceKey(s).length > 0);
+  const candidates: number[] = [];
+  clean.forEach((s, i) => {
+    if (i === 0 || i === ctaIdx) return;
+    if (OFFER_RE.test(s) || OFFER_NUMBER_RE.test(s)) candidates.push(i);
+  });
+  return candidates.find((i) => OFFER_NUMBER_RE.test(clean[i] as string)) ?? candidates[0];
+}
+
 export interface SentenceFit {
   /** Whole sentences assigned to each scene, in her order. */
   byScene: string[][];
@@ -362,8 +381,8 @@ export interface SentenceFit {
   /** Sentences that did not fit — dropped WHOLE, in her order. */
   dropped: string[];
   /** What was given its room first and can never appear in `dropped`: her opening
-   *  sentence, and her closing CTA when her copy has one. */
-  reserved: { opening?: string; cta?: string };
+   *  sentence, her OFFER (what she sells), and her closing CTA when her copy has one. */
+  reserved: { opening?: string; offer?: string; cta?: string };
 }
 
 /** SPEAKING TIME IS THE BUDGET (owner: "15 seconds means 15"). Her sentences are
@@ -386,7 +405,7 @@ export function fitClientSentencesToScenes(
 ): SentenceFit {
   const wps = opts.wordsPerSec && opts.wordsPerSec > 0 ? opts.wordsPerSec : 3;
   const byScene: string[][] = durations.map(() => []);
-  const reserved: { opening?: string; cta?: string } = {};
+  const reserved: { opening?: string; offer?: string; cta?: string } = {};
   if (!sentences.length || !durations.length) {
     return { byScene, spoken: [], dropped: sentences.slice(), reserved };
   }
@@ -398,12 +417,14 @@ export function fitClientSentencesToScenes(
     const n = Number(d);
     return Math.max(0, Math.floor((Number.isFinite(n) ? n : 0) * wps));
   });
-  const middles: string[][] = durations.map(() => []);
   const keep = new Set<number>();
+  /** Which scene each kept sentence of hers speaks in — read back in her order. */
+  const slotOf = new Map<number, number>();
 
   // HER FIRST SENTENCE — her hook — is spoken whatever the budget says.
   const opening = clean[0] as string;
   keep.add(0);
+  slotOf.set(0, 0);
   reserved.opening = opening;
   room[0] = (room[0] as number) - sentenceWordCount(opening);
 
@@ -414,10 +435,42 @@ export function fitClientSentencesToScenes(
   if (ctaIdx !== undefined && !keep.has(ctaIdx)) {
     cta = clean[ctaIdx] as string;
     keep.add(ctaIdx);
+    slotOf.set(ctaIdx, lastSlot);
     reserved.cta = cta;
     room[lastSlot] = (room[lastSlot] as number) - sentenceWordCount(cta);
   } else if (ctaIdx !== undefined) {
     reserved.cta = clean[ctaIdx] as string;
+  }
+
+  // HER OFFER — the line that says what she SELLS — IS NEVER DROPPED (Dec 18). On her
+  // own brief at 10s the condense gave up and this fallback dropped "EmpireLaunchAi
+  // gives you 60 faceless videos a month, plus unlimited edits of your own videos."
+  // whole, so the video pitched the pain and the CTA and never said what she sells.
+  // Her offer sentence is given its room BEFORE any other middle sentence: it takes
+  // the first scene that has room, and when no scene has room it takes the scene with
+  // the most room (over its estimate rather than out of the video, as her opening
+  // already does). Never in `dropped`.
+  const offerIdx = primaryOfferIndex(clean, ctaIdx);
+  if (offerIdx !== undefined && !keep.has(offerIdx)) {
+    const offer = clean[offerIdx] as string;
+    const words = sentenceWordCount(offer);
+    keep.add(offerIdx);
+    reserved.offer = offer;
+    let slot = -1;
+    for (let s = 0; s <= lastSlot; s++) {
+      if ((room[s] as number) >= words) {
+        slot = s;
+        break;
+      }
+    }
+    if (slot === -1) {
+      slot = 0;
+      for (let s = 1; s <= lastSlot; s++) {
+        if ((room[s] as number) > (room[slot] as number)) slot = s;
+      }
+    }
+    slotOf.set(offerIdx, slot);
+    room[slot] = (room[slot] as number) - words;
   }
 
   // The middle of her copy fills whatever room is left, in her order.
@@ -434,16 +487,19 @@ export function fitClientSentencesToScenes(
       }
     }
     if (slot === -1) continue;
-    middles[slot]!.push(sentence);
+    slotOf.set(i, slot);
     room[slot] = (room[slot] as number) - words;
     cursor = slot;
   }
 
+  // Every scene speaks its sentences in HER order — the reserved lines are placed by
+  // index, not glued to the front or back of whatever else landed there.
   for (let s = 0; s <= lastSlot; s++) {
-    const lines = [...(middles[s] as string[])];
-    if (s === 0) lines.unshift(opening);
-    if (cta && s === lastSlot) lines.push(cta);
-    byScene[s] = lines;
+    byScene[s] = [...slotOf.entries()]
+      .filter(([, slot]) => slot === s)
+      .map(([i]) => i)
+      .sort((a, b) => a - b)
+      .map((i) => clean[i] as string);
   }
 
   // What is spoken and what is dropped is read back off the placement, in her
@@ -471,9 +527,10 @@ export interface WholeSentenceResult<S> {
   /** Lines the strict pass took OUT of a scene because they were not hers — the
    *  planner's own copy that used to be spoken beside her sentences. */
   removedLines: Array<{ scene: number; narration: string }>;
-  /** Her opening sentence and her closing CTA — given their room FIRST, so they can
-   *  never be in `dropped` (owner, Dec 11). `cta` is absent when her copy has none. */
-  reserved: { opening?: string; cta?: string };
+  /** Her opening sentence, her OFFER (what she sells) and her closing CTA — given
+   *  their room FIRST, so they can never be in `dropped` (owner, Dec 11; offer Dec 18).
+   *  `cta` is absent when her copy has none; `offer` when her copy states no offer. */
+  reserved: { opening?: string; offer?: string; cta?: string };
 }
 
 /** THE POST-PLAN GUARANTEE. When a plan speaks the client's own copy, every line it

@@ -37,7 +37,7 @@
  * Zero media calls. Pure guards, exported so a $0 fixture can assert them.
  */
 
-import { closingCtaIndex, sentenceKey, splitClientSentences } from './clientCopySentences.js';
+import { OFFER_RE, closingCtaIndex, sentenceKey, splitClientSentences } from './clientCopySentences.js';
 import { extractClientIdentity } from './requestedVisuals.js';
 
 /** The same speaking rate the whole-sentence fit uses (clientCopySentences.ts). */
@@ -121,8 +121,8 @@ const CLAIM_TERMS = [
   'no cost', 'lowest', 'top-rated', 'trusted by', 'thousands of', 'millions of',
 ];
 
-/** A sentence that states what she SELLS: a number, or one of these. */
-const OFFER_RE = /\b(gives?|gives you|plus|unlimited|includes?|comes with|a month|per month|a week|per week|every month|every week|each month|for \$|costs?|price|plan|faceless|edits?)\b/i;
+// OFFER_RE (a sentence that states what she SELLS) is shared with the whole-sentence
+// fit so the condense guards and the fallback agree on what her offer is.
 
 /** Spoken words in a line: whitespace tokens that carry a letter or digit. */
 export function spokenWordCount(line: unknown): number {
@@ -139,6 +139,33 @@ export function sceneWordRooms(durations: number[], wordsPerSec = CONDENSE_WORDS
     const n = Number(d);
     return Math.max(0, Math.floor((Number.isFinite(n) ? n : 0) * wps));
   });
+}
+
+export interface BudgetOverrun { scene: number; words: number; room: number; over: number; line: string }
+
+/** The word-budget overruns in a guard failure list, read from the guard's own words. */
+export function budgetOverruns(failures: string[]): BudgetOverrun[] {
+  const out: BudgetOverrun[] = [];
+  for (const f of failures ?? []) {
+    const m = /^scene (\d+) has (\d+) words but room for (\d+) in [\d.]+s: "(.*)"$/.exec(String(f ?? '').trim());
+    if (!m) continue;
+    const words = Number(m[2]);
+    const room = Number(m[3]);
+    out.push({ scene: Number(m[1]), words, room, over: words - room, line: m[4] ?? '' });
+  }
+  return out;
+}
+
+/** TRUE when the ONLY thing wrong with a candidate is one or two words over a scene's
+ *  budget — the case a repair can fix. Dec 18, her live 10s plan: scene 2 was 13 words
+ *  for a 12-word scene ("Empire Launch AI gives you 60 faceless videos a month, plus
+ *  unlimited Editing."), the shortening was given up instead of asking for one word
+ *  less, and the fallback then dropped her offer from the video. */
+export function isNearBudgetOnly(failures: string[]): boolean {
+  const list = (failures ?? []).filter((f) => String(f ?? '').trim().length > 0);
+  if (!list.length) return false;
+  const over = budgetOverruns(list);
+  return over.length === list.length && over.every((o) => o.over >= 1 && o.over <= 2);
 }
 
 function contentWords(text: unknown): string[] {
@@ -419,6 +446,10 @@ export function buildCondenseRepairRequest(input: {
   const ctaIdx = closingCtaIndex(input.sentences);
   const cta = ctaIdx !== undefined ? input.sentences[ctaIdx] : undefined;
   const offers = offerSentences(input.sentences, ctaIdx);
+  const over = budgetOverruns(input.failures ?? []);
+  const budgetBlock = over.length
+    ? `\nWORD BUDGET — HARD LIMIT (cut words from these lines; never add a word):\n${over.map((o) => `- Scene ${o.scene} has ${o.words} words and its limit is ${o.room} words (${input.durations[o.scene - 1]}s): cut at least ${o.over} word${o.over === 1 ? '' : 's'} from "${o.line}" — it must be ${o.room} words or fewer.`).join('\n')}\n`
+    : '';
   return `FIX A REJECTED SHORT SCRIPT. Your lines broke the rules below — repair them.
 
 Her own copy, sentence by sentence — the ONLY material you may use:
@@ -431,6 +462,7 @@ ${input.lines.map((l, i) => `${i + 1}. "${l}"`).join('\n')}
 
 WHY IT WAS REJECTED (fix every one):
 - ${input.failures.join('\n- ')}
+${budgetBlock}
 
 Rewrite it so EVERY rule holds: exactly ${input.durations.length} lines, one per scene, each within its scene's word limit (${input.durations.map((d, i) => `scene ${i + 1}: ${d}s / at most ${rooms[i]} words`).join(', ')}), her closing line last and exact, her hook first and her offer in, nothing invented, her order and her voice kept, every line a complete natural sentence a person would say out loud (no trailing fragment, no ellipsis, no dash-welded sentences).
 
@@ -465,6 +497,7 @@ export async function condenseScriptToFit(input: {
   const guard = (lines: string[]) => condenseGuards({ lines, durations: input.durations, sentences: original, wordsPerSec: input.wordsPerSec });
   let failures: string[] = [];
   let lines: string[] | null = null;
+  let lastCandidate: string[] | null = null;
   let attempts = 0;
   let request = buildCondenseRequest(input);
   for (let i = 0; i < 2; i++) {
@@ -477,10 +510,38 @@ export async function condenseScriptToFit(input: {
     }
     const candidate = parseCondenseLines(reply);
     if (!candidate) { failures = ['the editor returned no lines']; request = `${buildCondenseRequest(input)}\n\nYour last answer had no "script.lines" array. Return ONLY {"script":{"lines":["…"]}}`; continue; }
+    lastCandidate = candidate;
     const g = guard(candidate);
     if (g.ok) { lines = candidate; failures = []; break; }
     failures = g.failures;
     request = `${buildCondenseRequest(input)}\n\nYOUR LAST ANSWER WAS REJECTED. Fix every one of these and return the corrected {"script":{"lines":["…"]}}:\n- ${g.failures.join('\n- ')}`;
+  }
+  // A CANDIDATE ONE OR TWO WORDS OVER ITS SCENE BUDGET GETS A REPAIR, NOT A REFUSAL
+  // (Dec 18 — her live 10s plan: scene 2 was 13 words for a 12-word scene and the
+  // shortening was given up, which dropped her offer from the video). The repair names
+  // the exact word budget of every over-budget scene and asks for the missing word(s)
+  // cut — bounded by MAX_CONDENSE_REPAIRS, then the shortening is given up on as before.
+  if (!lines && lastCandidate && isNearBudgetOnly(failures)) {
+    let candidate = lastCandidate;
+    let g = guard(candidate);
+    for (let r = 0; r < MAX_CONDENSE_REPAIRS && !g.ok; r++) {
+      attempts += 1;
+      let reply: any;
+      try {
+        reply = await input.callModel(buildCondenseRepairRequest({
+          sentences: original, lines: candidate, failures: g.failures,
+          durations: input.durations, durationSeconds: input.durationSeconds, wordsPerSec: input.wordsPerSec,
+        }));
+      } catch (e: any) {
+        return { ok: false, original, attempts, reason: `the repair call failed: ${e?.message || e}`, failures: g.failures };
+      }
+      const fixed = parseCondenseLines(reply);
+      if (!fixed) continue; // no lines back — the next repair names the same failures again
+      candidate = fixed;
+      g = guard(candidate);
+    }
+    if (g.ok) { lines = candidate; failures = []; }
+    else failures = g.failures;
   }
   if (!lines) {
     return { ok: false, original, attempts, reason: 'no candidate passed the guards', failures };
