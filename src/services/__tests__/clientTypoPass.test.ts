@@ -35,24 +35,67 @@ const HER_BRIEF =
   'Edits- upload your video and it cuts the gaps and pauses! Save time and money, get more done without doing a lot! ' +
   'Joint today- go to EmpireLaunchAI.com';
 
-// ═══ 1. HER 30s BRIEF — ONE FIX, AND NOTHING ELSE ═══════════════════════════
-test('her 30s brief: "Joint today" becomes "Join today", her site untouched, nothing else changed', () => {
+// ═══ 1. HER 30s BRIEF — TWO STATED FIXES, AND NOTHING ELSE ══════════════════
+test('her 30s brief: the stray I and "Joint today" are both fixed and both stated, her site untouched', () => {
   const pass = correctClientTypos(HER_BRIEF);
 
-  assert.deepEqual(pass.fixes, [{ from: 'Joint today', to: 'Join today' }], 'exactly one correction, named');
+  assert.deepEqual(
+    pass.fixes,
+    [
+      { from: 'IAre', to: 'Are', message: 'I removed a stray I at the start of \u201cAre you sick\u2026\u201d' },
+      { from: 'Joint today', to: 'Join today' },
+    ],
+    'both corrections are named — the stray I is a stated fix, not a silent strip',
+  );
+  assert.ok(
+    pass.text.startsWith('Are you sick and tired of paying for credits to get 1 thing done?'),
+    `her first sentence must start at "Are", not "IAre": ${JSON.stringify(pass.text.slice(0, 50))}`,
+  );
   assert.ok(
     pass.text.endsWith('Join today- go to EmpireLaunchAI.com'),
     `her closing line must be corrected and her site kept: ${JSON.stringify(pass.text.slice(-60))}`,
   );
   assert.equal(pass.text.includes('Joint today'), false, 'the typo must not survive anywhere in the brief');
+  assert.equal(pass.text.includes('IAre'), false, 'the welded I must not survive anywhere in the brief');
   // HER SITE IS HERS: unchanged, in the same place, spelled the same way.
   assert.equal(pass.text.includes('EmpireLaunchAI.com'), true, 'her site must survive the pass');
   // HER BRAND NAME IS HERS: the "EmpireLaunchAi" spelling she uses is kept as she uses it.
   assert.equal(pass.text.includes('EmpireLaunchAi gives you 60'), true, 'her brand name must not be respelled');
 
-  // NOTHING ELSE CHANGED — the pass is a dictionary, so the ONLY difference is the fix.
-  const before = HER_BRIEF.replace('Joint today', 'Join today');
+  // NOTHING ELSE CHANGED — the pass is a dictionary, so the ONLY difference is the fixes.
+  const before = HER_BRIEF.slice(1).replace('Joint today', 'Join today');
   assert.equal(pass.text, before, 'the pass changed something that was not on the list');
+});
+
+// ═══ 1b. THE STRAY I IS STATED, AND NEVER HER SITE OR BRAND ════════════════
+test('the stray I welded to her first word is a stated fix, and her site or brand is never touched', () => {
+  // The notice says it in plain words, the same way a corrected typo is said.
+  const notice = typoFixesNotice(correctClientTypos(HER_BRIEF).fixes);
+  assert.ok(
+    notice.includes('I removed a stray I at the start of \u201cAre you sick\u2026\u201d'),
+    `the notice must state the stray I: ${JSON.stringify(notice)}`,
+  );
+  assert.ok(notice.includes('\u201cJoint today\u201d is now \u201cJoin today\u201d'), 'and still state the typo');
+  assert.ok(notice.includes('Your site and brand name are untouched.'), 'and say her site was left alone');
+
+  // Same guardrails as the dictionary: a site, an email, a path or the brand is hers to spell.
+  for (const protectedText of [
+    'IEmpireLaunchAI.com is where to go',
+    'IEmpireLaunchAi gives you 60 videos',
+    'IAmazon.com is my shop',
+    'Ihello@empirelaunch.ai wrote to me',
+    '/IShop is the path',
+  ]) {
+    assert.deepEqual(
+      correctClientTypos(protectedText),
+      { text: protectedText, fixes: [] },
+      `the pass must not touch ${JSON.stringify(protectedText)}`,
+    );
+  }
+
+  // The weld is only at the START of the text, and only a capital I glued to a capital letter.
+  assert.deepEqual(correctClientTypos('I Are you sick'), { text: 'I Are you sick', fixes: [] });
+  assert.deepEqual(correctClientTypos('It is a great day').fixes, [], 'a real word starting with I is not a weld');
 });
 
 // ═══ 2. IT IS A DICTIONARY, NOT A SPELL-CHECKER ═════════════════════════════
@@ -152,6 +195,22 @@ test('the plan chat turn names the green button and states the correction', () =
   // THE CORRECTION IS STATED, IN HER OWN WORDS, AND HER SITE IS NOT PART OF IT.
   assert.ok(chat.includes('\u201cJoint today\u201d is now \u201cJoin today\u201d'), 'the turn must name the correction');
   assert.ok(chat.includes('Your site and brand name are untouched.'), 'and say her site was left alone');
+
+  // HER 30s BRIEF'S STRAY I: the same turn states it, in the same place, beside the typo.
+  const herFixes = correctClientTypos(HER_BRIEF).fixes;
+  const herPreview = buildScriptPreview({
+    projectId: 'her-30s-plan',
+    durationSeconds: 30,
+    spokenLines: lines,
+    sentences: ['Are you sick and tired of paying for credits to get 1 thing done?', 'Join today- go to EmpireLaunchAI.com'],
+    droppedLines: [],
+    endFlash: { text: 'EmpireLaunchAI.com' },
+    typoFixes: herFixes,
+  });
+  assert.ok(
+    herPreview.chatMessage.includes('I removed a stray I at the start of \u201cAre you sick\u2026\u201d'),
+    `the plan's chat turn must state the stray I: ${JSON.stringify(herPreview.chatMessage)}`,
+  );
   // THE LINES QUOTED ARE THE CORRECTED ONES — the words she will hear.
   assert.ok(chat.includes('\u201cJoin today- go to EmpireLaunchAI.com\u201d'), 'the turn must quote the corrected line');
   assert.equal(chat.includes('\u201cJoint today- go to EmpireLaunchAI.com\u201d'), false, 'never the typo as spoken');

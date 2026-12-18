@@ -29,6 +29,9 @@ export interface TypoFix {
   from: string;
   /** The words that will be previewed, spoken and captioned. */
   to: string;
+  /** How the notice says it, when the fix is not a word swap ("Joint today" -> "Join today").
+   *  The stray "I" welded to her first word is stated this way instead. */
+  message?: string;
 }
 
 export interface TypoPassResult {
@@ -86,14 +89,46 @@ function tokenize(text: string): Token[] {
   return out;
 }
 
+/** THE STRAY "I" WELDED TO HER FIRST WORD (owner, Dec 11 — run 2fc964d9).
+ *  Her brief was pasted as `"IAre you sick and tired of paying…"` — a capital `I` glued to a
+ *  following capital letter. There is no English word "IAre", and "I are you sick" must
+ *  never be spoken. It used to be stripped silently in the copy pass; it is STATED here,
+ *  the same way a corrected typo is, so the row records it and the plan's chat turn says
+ *  it out loud. Same guardrails as the dictionary: never her site, her email, her path or
+ *  her brand name — "IEmpireLaunchAI.com" and "IAmazon.com" are hers to spell. Pure. */
+function detectStrayWeld(text: string): { rest: string; fix: TypoFix } | null {
+  if (!/^I(?=[A-Z])/.test(text)) return null;
+  const tokenMatch = /^[A-Za-z']+/.exec(text);
+  if (!tokenMatch) return null;
+  const welded = tokenMatch[0];
+  const after = text[welded.length] ?? '';
+  if (/[.\/@]/.test(after)) return null; // part of a site, email or path
+  if (/^i?empirelaunch/i.test(welded)) return null; // her brand name
+  const fixedWord = welded.slice(1);
+  const rest = text.slice(1);
+  const words = rest.match(/[A-Za-z0-9']+/g) ?? [];
+  const shown = words.slice(0, 3).join(' ');
+  const more = words.length > 3;
+  const fix: TypoFix = {
+    from: welded,
+    to: fixedWord,
+    message: `I removed a stray I at the start of \u201c${shown}${more ? '\u2026' : ''}\u201d`,
+  };
+  return { rest, fix };
+}
+
 /** Correct the obvious typos in one piece of the client's own copy.
  *
  *  Replacements are collected and applied right-to-left so an earlier fix can never move
  *  a later one's offsets. Nothing outside the dictionary is ever changed. */
 export function correctClientTypos(text: string): TypoPassResult {
   if (!text || typeof text !== 'string') return { text: text ?? '', fixes: [] };
-  const tokens = tokenize(text);
-  const fixes: TypoFix[] = [];
+  // The stray welded "I" is handled FIRST, on the text itself, so the dictionary passes
+  // below see the same words she meant ("IAre you sick" -> "Are you sick").
+  const weld = detectStrayWeld(text);
+  const source = weld ? weld.rest : text;
+  const tokens = tokenize(source);
+  const fixes: TypoFix[] = weld ? [weld.fix] : [];
   const edits: Array<{ start: number; end: number; value: string; fix: TypoFix }> = [];
   const consumed = new Set<number>();
 
@@ -103,12 +138,12 @@ export function correctClientTypos(text: string): TypoPassResult {
     const a = tokens[i]!;
     const b = tokens[i + 1]!;
     if (a.protected || b.protected) continue;
-    const gap = text.slice(a.end, b.start);
+    const gap = source.slice(a.end, b.start);
     if (!/^\s+$/.test(gap)) continue; // a hyphen or punctuation means it is not the phrase
     const phrase = `${a.text.toLowerCase()} ${b.text.toLowerCase()}`;
     const hit = PHRASES.find((p) => p.from === phrase);
     if (!hit) continue;
-    const from = text.slice(a.start, b.end);
+    const from = source.slice(a.start, b.end);
     // Each word keeps ITS OWN casing: "Joint Today" -> "Join Today", not "Join today".
     const to = hit.to
       .split(' ')
@@ -133,8 +168,8 @@ export function correctClientTypos(text: string): TypoPassResult {
     fixes.push({ from: t.text, to });
   }
 
-  if (!edits.length) return { text, fixes: [] };
-  let out = text;
+  if (!edits.length) return { text: source, fixes: weld ? [weld.fix] : [] };
+  let out = source;
   for (const e of edits.sort((x, y) => y.start - x.start)) {
     out = out.slice(0, e.start) + e.value + out.slice(e.end);
   }
@@ -176,7 +211,9 @@ export function dedupeTypoFixes(fixes: TypoFix[]): TypoFix[] {
 export function typoFixesNotice(fixes: TypoFix[]): string {
   const list = dedupeTypoFixes(fixes);
   if (!list.length) return '';
-  const said = list.map((f) => `\u201c${f.from}\u201d is now \u201c${f.to}\u201d`).join(', ');
+  const said = list
+    .map((f) => f.message || `\u201c${f.from}\u201d is now \u201c${f.to}\u201d`)
+    .join(', ');
   return list.length === 1
     ? `I also fixed one small typo in your copy before showing it to you: ${said}. Your site and brand name are untouched.`
     : `I also fixed ${list.length} small typos in your copy before showing it to you: ${said}. Your site and brand name are untouched.`;

@@ -354,8 +354,15 @@ test('PHASE 1 — the plan call returns her eight lines, scene by scene, and cos
     assert.equal(row!.metadata.approvedPlan.planHash, preview.planHash, 'the stored fingerprint must be the previewed script');
     assert.deepEqual(row!.metadata.approvedPlan.lines, preview.spokenLines, 'the stored script must be the previewed script');
     // EVERY FIX IS ON THE RECORD: a correction nobody can audit is a rewrite.
-    assert.deepEqual(row!.metadata.typoFixes.fixes, [{ from: 'Joint today', to: 'Join today' }], 'the correction must be recorded');
-    assert.equal(row!.metadata.typoFixes.count, 1);
+    assert.deepEqual(
+      row!.metadata.typoFixes.fixes,
+      [
+        { from: 'IAre', to: 'Are', message: 'I removed a stray I at the start of \u201cAre you sick\u2026\u201d' },
+        { from: 'Joint today', to: 'Join today' },
+      ],
+      'both corrections must be recorded — the stray I is a stated fix, not a silent strip',
+    );
+    assert.equal(row!.metadata.typoFixes.count, 2);
   } finally {
     stubs.restore();
     db();
