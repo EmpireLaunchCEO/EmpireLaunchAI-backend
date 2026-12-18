@@ -475,8 +475,79 @@ export interface CondenseResult {
   original: string[];
   attempts: number;
   qualityVerdict?: 'ok' | 'rewrite';
+  /** The trailing clauses the deterministic comma trim cut, named for the preview/trace. */
+  trimmedClauses?: Array<{ scene: number; removed: string }>;
   failures?: string[];
   reason?: string;
+}
+
+/** Drop trailing comma-clauses until the line fits `room` spoken words; keeps a full stop. */
+function trimLineAtClause(line: string, room: number): string | null {
+  const clauses = String(line ?? '').split(/,\s+/);
+  if (clauses.length < 2) return null;
+  for (let k = clauses.length - 1; k >= 1; k--) {
+    let candidate = clauses.slice(0, k).join(', ').replace(/[\s,;:]+$/, '');
+    if (!candidate) continue;
+    if (!/[.!?]$/.test(candidate)) candidate += '.';
+    if (spokenWordCount(candidate) <= room) return candidate;
+  }
+  return null;
+}
+
+/** What the trim removed, read off the two strings (never guessed). */
+function removedClause(before: string, after: string): string {
+  const b = String(before ?? '').trim();
+  const a = String(after ?? '').trim().replace(/[.!?]$/, '');
+  if (a && b.startsWith(a)) {
+    return b.slice(a.length).replace(/^[,\s]+/, '').replace(/[.!?]$/, '');
+  }
+  return b;
+}
+
+/**
+ * THE CLAUSE TRIM — the deterministic last resort when the editor will not cut its own
+ * over-budget line (Dec 18, live 10s plan: scene 2 was 13 words for a 12-word scene and
+ * both repairs returned the same 13 words — the model reads "plus unlimited Editing" as
+ * part of her offer and will not drop it). Trims the trailing clause at a comma boundary
+ * ("…a month, plus unlimited Editing." → "…a month.") until the line fits its scene's word
+ * room, then RE-GUARDS THE WHOLE SCRIPT: only a script that passes every guard is
+ * returned, so a trim can never drop her number, her offer or her closing line. Her
+ * closing line is never trimmed. Returns null when no trim gets a passing script.
+ */
+export function trimOverBudgetAtClause(input: {
+  lines: string[];
+  durations: number[];
+  sentences: string[];
+  wordsPerSec?: number;
+}): { lines: string[]; trims: Array<{ scene: number; removed: string }> } | null {
+  const sentences = (input.sentences ?? []).filter((s) => sentenceKey(s).length > 0);
+  const ctaIdx = closingCtaIndex(sentences);
+  const cta = ctaIdx !== undefined ? sentences[ctaIdx].replace(/\s+/g, ' ').trim() : undefined;
+  const rooms = sceneWordRooms(input.durations, input.wordsPerSec);
+  const out = (input.lines ?? []).map((l) => String(l ?? '').replace(/\s+/g, ' ').trim());
+  const trims: Array<{ scene: number; removed: string }> = [];
+  for (let pass = 0; pass < 4; pass++) {
+    const g = condenseGuards({ lines: out, durations: input.durations, sentences, wordsPerSec: input.wordsPerSec });
+    const over = budgetOverruns(g.failures);
+    if (!over.length) break;
+    let changed = false;
+    for (const o of over) {
+      const i = o.scene - 1;
+      const line = out[i];
+      if (line === undefined || (cta && line === cta)) continue;
+      const trimmed = trimLineAtClause(line, rooms[i] ?? o.room);
+      if (trimmed && trimmed !== line) {
+        out[i] = trimmed;
+        trims.push({ scene: o.scene, removed: removedClause(line, trimmed) });
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  if (!trims.length) return null;
+  const final = condenseGuards({ lines: out, durations: input.durations, sentences, wordsPerSec: input.wordsPerSec });
+  if (!final.ok) return null;
+  return { lines: out, trims };
 }
 
 /**
@@ -499,6 +570,7 @@ export async function condenseScriptToFit(input: {
   let lines: string[] | null = null;
   let lastCandidate: string[] | null = null;
   let attempts = 0;
+  let trimmedClauses: Array<{ scene: number; removed: string }> = [];
   let request = buildCondenseRequest(input);
   for (let i = 0; i < 2; i++) {
     attempts += 1;
@@ -541,7 +613,18 @@ export async function condenseScriptToFit(input: {
       g = guard(candidate);
     }
     if (g.ok) { lines = candidate; failures = []; }
-    else failures = g.failures;
+    else { lastCandidate = candidate; failures = g.failures; }
+  }
+  // THE EDITOR WOULD NOT CUT IT — SO THE TRIM DOES (Dec 18, live 10s plan).
+  // The live candidate was "…a month, plus unlimited Editing." (13 words in a 12-word
+  // scene). It also broke a second guard — the capitalised "Editing" is not in her copy —
+  // so `isNearBudgetOnly` was false and the repair never even ran. The trim cuts the
+  // trailing clause at a comma boundary and then RE-GUARDS THE WHOLE SCRIPT: it is only
+  // accepted when EVERY guard passes, so it can never drop her number, her offer or her
+  // closing line — and the invented-name failure disappears with the clause it came from.
+  if (!lines && lastCandidate && budgetOverruns(failures).length > 0) {
+    const trimmed = trimOverBudgetAtClause({ lines: lastCandidate, durations: input.durations, sentences: original, wordsPerSec: input.wordsPerSec });
+    if (trimmed) { lines = trimmed.lines; failures = []; trimmedClauses = trimmed.trims; }
   }
   if (!lines) {
     return { ok: false, original, attempts, reason: 'no candidate passed the guards', failures };
@@ -579,6 +662,11 @@ export async function condenseScriptToFit(input: {
         g = guard(candidate);
       }
       if (!g.ok) {
+        // The rewrite's over-budget line gets the same deterministic comma trim as above.
+        const trimmed = trimOverBudgetAtClause({ lines: candidate, durations: input.durations, sentences: original, wordsPerSec: input.wordsPerSec });
+        if (trimmed) { candidate = trimmed.lines; g = guard(candidate); trimmedClauses = trimmed.trims; }
+      }
+      if (!g.ok) {
         return { ok: false, original, attempts, qualityVerdict: 'rewrite', reason: 'the quality pass rewrite broke a guard and the repair did not fix it', failures: g.failures };
       }
       failures = [];
@@ -587,14 +675,17 @@ export async function condenseScriptToFit(input: {
   } catch (e: any) {
     return { ok: false, original, attempts, reason: `the quality pass failed: ${e?.message || e}`, failures };
   }
-  return { ok: true, lines, original, attempts, qualityVerdict: verdict };
+  return { ok: true, lines, original, attempts, qualityVerdict: verdict, ...(trimmedClauses.length ? { trimmedClauses } : {}) };
 }
 
 /** What she is told when her script was shortened: plain words, no money word. */
-export function condensedToFitNotice(durationSeconds: number, lines: string[], original: string[]): string {
+export function condensedToFitNotice(durationSeconds: number, lines: string[], original: string[], trimmed?: Array<{ scene: number; removed: string }>): string {
+  const trimLine = trimmed && trimmed.length
+    ? ` To fit, I cut the end of ${trimmed.map((t) => `scene ${t.scene} at a comma: \u201c${t.removed}\u201d`).join(', ')}.`
+    : '';
   return `Your copy was longer than ${durationSeconds} seconds, so I shortened it to fit. ` +
     `It still opens with your hook, still makes your offer, and ends with your closing line exactly as you wrote it. ` +
-    `Nothing was added that you did not say.\n\n` +
+    `Nothing was added that you did not say.${trimLine}\n\n` +
     `What your video will say:\n${lines.map((l, i) => `Scene ${i + 1}: \u201c${l}\u201d`).join('\n')}\n\n` +
     `Your original wording:\n${original.map((s) => `\u201c${s}\u201d`).join('\n')}`;
 }

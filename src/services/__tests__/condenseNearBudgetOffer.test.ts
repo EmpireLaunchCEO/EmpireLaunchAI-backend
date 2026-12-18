@@ -28,6 +28,8 @@ import {
   condenseScriptToFit,
   isNearBudgetOnly,
   budgetOverruns,
+  spokenWordCount,
+  trimOverBudgetAtClause,
 } from '../condenseToFit.js';
 import { splitClientSentences } from '../clientCopySentences.js';
 
@@ -116,10 +118,12 @@ test('condenseScriptToFit repairs the one-word overrun instead of giving up', as
   assert.ok(/Scene 2 has 13 words and its limit is 12 words \(4s\): cut at least 1 word/.test(repair!));
 });
 
-test('a repair that keeps missing the budget is bounded and still refuses', async () => {
+// ═══ 1b. THE MODEL REPEATS THE 13 WORDS — THE COMMA TRIM LANDS IT (Dec 18) ═══
+test('a repair that keeps returning the over-budget line is bounded, then the comma trim lands it', async () => {
   const requests: string[] = [];
   const callModel = async (request: string) => {
     requests.push(request);
+    if (/JUDGE A SHORTENED SCRIPT/.test(request)) return { script: { verdict: 'ok' } };
     return { script: { lines: OVER_BUDGET_RAW } };
   };
   const res = await condenseScriptToFit({
@@ -128,9 +132,32 @@ test('a repair that keeps missing the budget is bounded and still refuses', asyn
     durationSeconds: 10,
     callModel,
   });
-  assert.equal(res.ok, false);
-  assert.ok(res.failures?.some((f) => /13 words but room for 12/.test(f)));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  // The trailing clause is cut at the comma: "…a month, plus unlimited edits." → "…a month."
+  assert.deepEqual(res.lines, REPAIRED_RAW);
+  assert.deepEqual(res.trimmedClauses, [{ scene: 2, removed: 'plus unlimited edits' }]);
   assert.equal(requests.filter((r) => /FIX A REJECTED SHORT SCRIPT/.test(r)).length, 2, 'write, write, then two repairs');
+  // Every line fits its scene's word room: 15 / 12 / 9.
+  res.lines!.forEach((l, i) => assert.ok(spokenWordCount(l) <= [15, 12, 9][i], `scene ${i + 1} over budget: ${l}`));
+});
+
+test('the comma trim never drops her number — an offer whose number sits in the trailing clause is still refused', async () => {
+  const sentences = splitClientSentences(HER_BRIEF);
+  // The 60 is in the trailing clause: cutting at the comma would lose it.
+  const candidate = [
+    HOOK,
+    'Empire Launch AI gives you faceless videos a month, plus 60 unlimited edits.',
+    CTA_RAW,
+  ];
+  const trimmed = trimOverBudgetAtClause({ lines: candidate, durations: DURATIONS_10, sentences });
+  assert.equal(trimmed, null, 'a trim that drops her number must not be accepted');
+  const callModel = async (request: string) => {
+    if (/JUDGE A SHORTENED SCRIPT/.test(request)) return { script: { verdict: 'ok' } };
+    return { script: { lines: candidate } };
+  };
+  const res = await condenseScriptToFit({ sentences, durations: DURATIONS_10, durationSeconds: 10, callModel });
+  assert.equal(res.ok, false, JSON.stringify(res));
+  assert.ok(res.failures?.some((f) => /13 words but room for 12/.test(f)), JSON.stringify(res.failures));
 });
 
 // ─── IN-MEMORY DATABASE (same fake as planBeforeRender.test.ts) ─────────────
@@ -250,7 +277,7 @@ function herPlan10() {
 }
 
 /** The router: planner plan for everything except the condense calls. */
-function stubEverything(opts: { condenseRepairs: boolean }) {
+function stubEverything(opts: { condenseRepairs: boolean; overBudget?: string[] }) {
   const calls: Calls = { planner: 0, image: 0, voice: 0, veo: 0, condense: 0, repair: 0 };
   const engine: any = renderingEngine;
   const veo: any = veoVideoService;
@@ -258,6 +285,7 @@ function stubEverything(opts: { condenseRepairs: boolean }) {
   const router: any = aiRouter;
   const usage: any = usageService;
   const requests: string[] = [];
+  const candidate = opts.overBudget ?? OVER_BUDGET;
 
   const orig = {
     route: router.route,
@@ -273,11 +301,11 @@ function stubEverything(opts: { condenseRepairs: boolean }) {
     requests.push(request);
     if (/SHORTEN HER SCRIPT TO FIT/.test(request)) {
       calls.condense += 1;
-      return { script: { lines: OVER_BUDGET } }; // the live 13-word candidate, every time
+      return { script: { lines: candidate } }; // the live 13-word candidate, every time
     }
     if (/FIX A REJECTED SHORT SCRIPT/.test(request)) {
       calls.repair += 1;
-      return { script: { lines: opts.condenseRepairs ? REPAIRED : OVER_BUDGET } };
+      return { script: { lines: opts.condenseRepairs ? REPAIRED : candidate } };
     }
     if (/JUDGE A SHORTENED SCRIPT/.test(request)) return { script: { verdict: 'ok' } };
     calls.planner += 1;
@@ -315,9 +343,9 @@ function herLaunch10() {
   };
 }
 
-async function planHerBrief10(condenseRepairs: boolean) {
+async function planHerBrief10(condenseRepairs: boolean, overBudget?: string[]) {
   const dbRestore = installDb();
-  const stubs = stubEverything({ condenseRepairs });
+  const stubs = stubEverything({ condenseRepairs, overBudget });
   try {
     const planned = await sceneVideoPipelineService.planProject(herLaunch10());
     return { planned, stubs, dbRestore };
@@ -353,9 +381,52 @@ test('10s plan: the one-word overrun is repaired and the plan says her offer', {
   }
 });
 
-// ═══ 3. THE FALLBACK NEVER DROPS HER OFFER AT 10s ═══════════════════════════
-test('10s plan: when the condense gives up, hook + offer + CTA all survive', { timeout: 60_000 }, async () => {
-  const { planned, stubs, dbRestore } = await planHerBrief10(false);
+// ═══ 3. THE LIVE 10s CANDIDATE — 13 WORDS AND CAPITAL "Editing" — TRIM LANDS IT ══
+/** The exact line the live 10s plan produced: 13 words in the 12-word 4s scene, and
+ *  the capitalised "Editing" is not in her copy (a second guard failure — which is why
+ *  `isNearBudgetOnly` was false and the model repair never ran). */
+const LIVE_OVER_BUDGET = [HOOK, 'Empire Launch AI gives you 60 faceless videos a month, plus unlimited Editing.', CTA];
+test('10s plan: the live 13-word line with capital "Editing" — the comma trim lands it, every scene within budget, and the cut clause is announced', { timeout: 60_000 }, async () => {
+  const { planned, stubs, dbRestore } = await planHerBrief10(false, LIVE_OVER_BUDGET);
+  try {
+    const { preview } = planned;
+    const lines = spokenLines(preview);
+    const joined = lines.join(' ');
+    assert.deepEqual(lines, REPAIRED, `the 10s plan must speak the trimmed script: ${JSON.stringify(lines)}`);
+    assert.equal(lines.length, 3, `three scenes, every one speaking: ${JSON.stringify(lines)}`);
+    assert.ok(joined.includes(HOOK), `the hook is missing: ${JSON.stringify(lines)}`);
+    assert.ok(joined.includes('60 faceless videos a month'), `the offer is missing — the 10s video never says what she sells: ${JSON.stringify(lines)}`);
+    assert.ok(joined.includes(CTA), `her closing line is missing: ${JSON.stringify(lines)}`);
+    // NOTHING OVER ITS SCENE BUDGET: the 10s plan is 15 / 12 / 9 words of room.
+    preview.spokenLines.forEach((l, i) => {
+      assert.ok(spokenWordCount(l.line) <= [15, 12, 9][i], `scene ${l.scene} has ${spokenWordCount(l.line)} words, over its ${[15, 12, 9][i]}-word room: "${l.line}"`);
+    });
+    // The condense ran, the model repair was never reachable (a second guard failed), and
+    // the deterministic comma trim is what landed the script.
+    assert.ok(stubs.calls.condense >= 1, 'the condense never ran');
+    assert.equal(stubs.calls.repair, 0, 'the model repair cannot run while another guard fails');
+    // THE CUT CLAUSE IS ANNOUNCED IN THE PREVIEW, like any shortening.
+    const msg = String(preview.chatMessage);
+    assert.ok(/I shortened the script to fit/.test(msg), msg);
+    assert.ok(/cut the end of scene 2 at a comma: \u201cplus unlimited Editing\u201d/.test(msg), msg);
+    assert.ok(/Your original wording, for comparison:/.test(msg), msg);
+    assert.deepEqual((preview.condensed as any)?.trimmed, [{ scene: 2, removed: 'plus unlimited Editing' }]);
+    assert.equal(stubs.calls.image + stubs.calls.voice + stubs.calls.veo, 0);
+    assert.equal(stubs.renders.length, 0);
+    assert.equal(inserts.filter((i) => i.table === schema.approvals).length, 0);
+    assert.equal(preview.costUsd, 0);
+    assert.equal(preview.quotaConsumed, false);
+  } finally {
+    stubs.restore();
+    dbRestore();
+  }
+});
+
+// ═══ 4. THE FALLBACK STILL KEEPS HER OFFER WHEN NO TRIM CAN SAVE IT ═════════
+test('10s plan: when the condense cannot be rescued (no comma to cut), hook + offer + CTA all survive', { timeout: 60_000 }, async () => {
+  // No comma boundary: the 13-word line cannot be trimmed, so the condense gives up.
+  const noComma = [HOOK, 'Empire Launch AI gives you 60 faceless videos a month plus unlimited Editing.', CTA];
+  const { planned, stubs, dbRestore } = await planHerBrief10(false, noComma);
   try {
     const { preview } = planned;
     const lines = spokenLines(preview);
@@ -366,7 +437,7 @@ test('10s plan: when the condense gives up, hook + offer + CTA all survive', { t
     assert.ok(joined.includes(CTA), `her closing line is missing: ${JSON.stringify(lines)}`);
     assert.equal((preview.droppedLines as string[]).includes(OFFER_FULL), false, 'her offer was named as dropped');
     // The condense really did give up on this run — the fallback is what kept the offer.
-    assert.ok(stubs.calls.repair >= 1, 'the condense never reached its repair');
+    assert.ok(stubs.calls.condense >= 1, 'the condense never ran');
     assert.equal(stubs.calls.image + stubs.calls.voice + stubs.calls.veo, 0);
     assert.equal(stubs.renders.length, 0);
     assert.equal(inserts.filter((i) => i.table === schema.approvals).length, 0);

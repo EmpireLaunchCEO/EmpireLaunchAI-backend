@@ -5096,7 +5096,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     /** Her copy that did not fit the whole-sentence pass — the trigger for CONDENSE TO FIT. */
     let clientCopyDidNotFit = false;
     /** The shortened script that passed the guards AND the quality pass, or null. */
-    let condensedFit: { lines: string[]; original: string[]; qualityVerdict?: string; attempts: number } | null = null;
+    let condensedFit: { lines: string[]; original: string[]; qualityVerdict?: string; attempts: number; trimmedClauses?: Array<{ scene: number; removed: string }> } | null = null;
     if (!input.script && !input.narrationScript) {
       clientCopySentences = clientCopySentencesFor({ cleanBrief: cleanIdea, conversation: input.conversation });
       if (clientCopySentences.length) {
@@ -5247,9 +5247,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
           callModel: (request) => paidCall({ projectId, kind: 'planner' }, () => aiRouter.route({ userId: input.userId, request, mode: 'generate', purpose: 'condense' })),
         });
         if (res.ok && res.lines && res.lines.length === planned.length) {
-          condensedFit = { lines: res.lines.slice(), original: res.original.slice(), qualityVerdict: res.qualityVerdict, attempts: res.attempts };
+          condensedFit = { lines: res.lines.slice(), original: res.original.slice(), qualityVerdict: res.qualityVerdict, attempts: res.attempts, ...(res.trimmedClauses?.length ? { trimmedClauses: res.trimmedClauses } : {}) };
           planned.forEach((sc, i) => { sc.narration = res.lines![i] as string; });
-          trace(`condensed_to_fit project=${projectId} scenes=${res.lines.length} attempts=${res.attempts} verdict=${res.qualityVerdict} lines=[${res.lines.join(' | ')}] — her copy was longer than ${duration}s, so the script was shortened to fit; nothing invented`);
+          trace(`condensed_to_fit project=${projectId} scenes=${res.lines.length} attempts=${res.attempts} verdict=${res.qualityVerdict} lines=[${res.lines.join(' | ')}]${res.trimmedClauses?.length ? ` trimmed=[${res.trimmedClauses.map((t) => `scene ${t.scene} cut "${t.removed}"`).join('; ')}]` : ''} — her copy was longer than ${duration}s, so the script was shortened to fit; nothing invented`);
         } else {
           trace(`condensed_to_fit_failed project=${projectId} reason=${res.reason} failures=[${(res.failures || []).join('; ')}] — her whole sentences stand and what did not fit stays named`);
         }
@@ -5862,8 +5862,8 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         ? {
             condensedToFit: {
               count: condensedFit.lines.length,
-              clientMessage: condensedToFitNotice(duration, condensedFit.lines, condensedFit.original),
-              detail: `condensed ${condensedFit.lines.length} scenes from ${condensedFit.original.length} sentences; verdict=${condensedFit.qualityVerdict}; attempts=${condensedFit.attempts}`,
+              clientMessage: condensedToFitNotice(duration, condensedFit.lines, condensedFit.original, condensedFit.trimmedClauses),
+              detail: `condensed ${condensedFit.lines.length} scenes from ${condensedFit.original.length} sentences; verdict=${condensedFit.qualityVerdict}; attempts=${condensedFit.attempts}${condensedFit.trimmedClauses?.length ? `; trimmed=${condensedFit.trimmedClauses.map((t) => `scene ${t.scene}: ${t.removed}`).join(' | ')}` : ''}`,
             },
           }
         : {}),
@@ -5904,7 +5904,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
             silentScenes: clientCopySilentScenes.slice(),
             endFlash: (requested.endFlash ?? null) as EndFlashSpec | null,
             ...(condensedFit
-              ? { condensed: { lines: condensedFit.lines.slice(), original: condensedFit.original.slice() } }
+              ? { condensed: { lines: condensedFit.lines.slice(), original: condensedFit.original.slice(), ...(condensedFit.trimmedClauses?.length ? { trimmed: condensedFit.trimmedClauses } : {}) } }
               : {}),
             costUsd: 0,
             quotaConsumed: false,
@@ -6045,7 +6045,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       // CONDENSE TO FIT (owner, Dec 18): the preview says it shortened her script and shows
       // her original wording beside it.
       condensed: approved.condensed && Array.isArray(approved.condensed.lines)
-        ? { lines: approved.condensed.lines as string[], original: Array.isArray(approved.condensed.original) ? approved.condensed.original as string[] : (Array.isArray(approved.sentences) ? approved.sentences : []) }
+        ? { lines: approved.condensed.lines as string[], original: Array.isArray(approved.condensed.original) ? approved.condensed.original as string[] : (Array.isArray(approved.sentences) ? approved.sentences : []), ...(Array.isArray(approved.condensed.trimmed) ? { trimmed: approved.condensed.trimmed } : {}) }
         : null,
       // THE CORRECTIONS SHE IS SHOWN: recorded on the row when the brief was planned,
       // stated in the same chat turn as the lines they correct.
