@@ -145,13 +145,23 @@ test('the plan now speaks her whole sentences, in her order, and names what did 
     true,
     `the closing scene must SAY her site: ${out.script[2]!.narration}`,
   );
-  assert.deepEqual(out.reserved, { opening: HER_SENTENCES[0], cta: 'Joint today- go to EmpireLaunchAI.com' });
-  // The CTA is never one of the lines that did not fit.
+  assert.deepEqual(out.reserved, {
+    opening: HER_SENTENCES[0],
+    offer: 'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.',
+    cta: 'Joint today- go to EmpireLaunchAI.com',
+  });
+  // The CTA and her OFFER are never among the lines that did not fit (offer: Dec 18).
   assert.equal(out.dropped.includes('Joint today- go to EmpireLaunchAI.com'), false, 'her site line was dropped');
   assert.equal(out.dropped.includes(HER_SENTENCES[0]!), false, 'her opening was dropped');
-  // What went is the MIDDLE of her copy — the sentences between her hook and her CTA.
+  assert.equal(
+    out.dropped.includes('EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.'),
+    false,
+    'her offer was dropped — the video would never say what she sells',
+  );
+  assert.ok(out.spoken.includes('EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.'));
+  // What went is the rest of the MIDDLE of her copy.
   assert.deepEqual(out.dropped, [
-    'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.',
+    'Stop wasting hours doing it all!',
     'Pay a low monthly fee, type in what I want and the video is made.',
     'Edits- upload your video and it cuts the gaps and pauses!',
     'Save time and money, get more done without doing a lot!',
@@ -265,9 +275,19 @@ test('her closing CTA is spoken even when the budget cannot hold anything else',
   assert.equal(fit.spoken.includes('Joint today- go to EmpireLaunchAI.com'), true, 'her site line must be spoken');
   assert.equal(fit.spoken.includes(HER_SENTENCES[0]!), true, 'her opening must be spoken');
   assert.equal(fit.dropped.includes('Joint today- go to EmpireLaunchAI.com'), false);
-  // Everything between them is what pays for it.
-  assert.deepEqual(fit.dropped, HER_SENTENCES.slice(1, -1));
-  assert.deepEqual(fit.byScene[0], [HER_SENTENCES[0], 'Joint today- go to EmpireLaunchAI.com']);
+  // Her OFFER is spoken too — it is never the line that pays for the room (Dec 18).
+  const OFFER = 'EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.';
+  assert.equal(fit.reserved.offer, OFFER);
+  assert.equal(fit.dropped.includes(OFFER), false, 'her offer was dropped');
+  // Everything else between them is what pays for it.
+  assert.deepEqual(fit.dropped, [
+    'Spending hundreds to accomplish tasks.',
+    'Stop wasting hours doing it all!',
+    'Pay a low monthly fee, type in what I want and the video is made.',
+    'Edits- upload your video and it cuts the gaps and pauses!',
+    'Save time and money, get more done without doing a lot!',
+  ]);
+  assert.deepEqual(fit.byScene[0], [HER_SENTENCES[0], OFFER, 'Joint today- go to EmpireLaunchAI.com']);
 });
 
 test('the CTA keeps its place at the end of the video, in her order', () => {

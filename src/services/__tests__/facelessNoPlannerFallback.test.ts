@@ -181,9 +181,12 @@ test('15s faceless: the planner\'s invented lines never reach the preview; her l
 
 // ═══ 2. NOTHING OF HERS FITS A SCENE — IT SAYS NOTHING, NAMED, NEVER THE PLANNER'S LINE ══
 test('15s faceless: a scene nothing of hers fits is silent and named — the planner\'s line never stands in', async () => {
+  // A long middle sentence that is NOT her offer (Dec 18: her offer is now reserved like
+  // her opening and her CTA and is never dropped — so the silent-scene case is a long
+  // sentence that states no offer).
   const briefWithLongMiddle =
     'Are you sick of paying for credits? ' +
-    'EmpireLaunchAi gives you sixty faceless videos every single month plus unlimited edits of every video you upload yourself today. ' +
+    'Spending whole evenings wrestling with complicated software that never does what you actually wanted it to do again and again. ' +
     'Join today- go to EmpireLaunchAI.com';
   const { r, row } = await plan15(briefWithLongMiddle, PLANNER_15S);
   const preview = r.preview;
@@ -203,7 +206,7 @@ test('15s faceless: a scene nothing of hers fits is silent and named — the pla
     assert.ok(preview.chatMessage.includes(`Scene ${scene}: (no words)`), `the chat must name the silent scene ${scene}`);
   }
   // Her long line is named as not fitting, never halved and never replaced.
-  assert.ok(preview.droppedLines.some((d) => /sixty faceless videos/.test(d)), `the line that did not fit must be named: ${JSON.stringify(preview.droppedLines)}`);
+  assert.ok(preview.droppedLines.some((d) => /wrestling with complicated software/.test(d)), `the line that did not fit must be named: ${JSON.stringify(preview.droppedLines)}`);
   assert.equal(row.metadata.approvedPlan.silentScenes.length, silent.length, 'the stored plan must name the same silent scenes');
   assert.equal(preview.costUsd, 0);
 });

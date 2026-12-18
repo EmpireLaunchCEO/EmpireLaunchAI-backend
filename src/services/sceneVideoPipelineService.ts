@@ -5118,6 +5118,9 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
         if (whole.reserved?.cta) {
           trace(`client_copy_cta_reserved project=${projectId} cta="${whole.reserved.cta}" — her closing line is given its room FIRST and is never one of the dropped sentences`);
         }
+        if (whole.reserved?.offer) {
+          trace(`client_copy_offer_reserved project=${projectId} offer="${whole.reserved.offer}" — her offer is given its room before any other middle sentence and is never dropped`);
+        }
         if (whole.dropped.length) {
           trace(`client_copy_dropped project=${projectId} count=${whole.dropped.length} dropped=[${whole.dropped.join(' | ')}] — these do not fit ${duration}s and were dropped WHOLE, never halved`);
         }
