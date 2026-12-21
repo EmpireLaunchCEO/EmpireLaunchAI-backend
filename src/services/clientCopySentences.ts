@@ -102,18 +102,120 @@ const COLOUR_WORDS = new Set([
   'brown', 'maroon', 'dark', 'light', 'bright', 'pastel', 'neon', 'bold', 'subtle',
 ]);
 
+/** THE REPLIES WE ASK FOR (owner, Dec 18 — live 30s/15s plans). The consultant chat
+ *  asks the client a handful of questions: which platform, where the captions sit,
+ *  which style, a length change, a CTA confirmation. A reply to one of those is an
+ *  INSTRUCTION about the video, never copy to speak — however many words it takes.
+ *  These are the closed shapes such a reply has. */
+const PLATFORM_ANSWER_RE = /^(?:tiktok|instagram(?:\s+reels?)?|youtube(?:\s+shorts?)?|facebook|snapchat)$/i;
+const CAPTION_POSITION_RE = /^(?:top|bottom|middle|center|spread\s+down(?:\s+the\s+frame)?)$/i;
+const DELEGATION_ANSWER_RE = /^(?:you|u)\s+(?:pick|choose|decide|select|call\s+it)\b/i;
+const LENGTH_CHANGE_ANSWER_RE = /\b(?:change[ds]?|switch(?:ed)?|set|make\s+it|shorten(?:ed)?|cut|trim(?:med)?)\b.*\b\d+\s*(?:seconds?|secs?|minutes?|mins?)\b/i;
+const BARE_LENGTH_RE = /^(?:to\s+)?\d+\s*(?:seconds?|secs?|minutes?|mins?)$/i;
+const CTA_CONFIRM_ANSWER_RE = /^(?:join\s+(?:today|now|us)|yes|no|sure|ok|okay|perfect|sounds\s+good|that(?:'s|\s+is)\s+fine|looks\s+good)$/i;
+
+/** TRUE when this text is a reply to a question we asked — a platform, a caption
+ *  position, a style pick ("You pick - it's for a creation platform"), a length
+ *  change ("I changed this to 15 seconds"), a CTA confirmation ("Join today").
+ *  Such a reply is an instruction about the video and may never be spoken. Pure. */
+export function isAnswerPhrase(raw: unknown): boolean {
+  const key = sentenceKey(raw);
+  if (!key) return false;
+  return (
+    PLATFORM_ANSWER_RE.test(key) ||
+    CAPTION_POSITION_RE.test(key) ||
+    DELEGATION_ANSWER_RE.test(key) ||
+    LENGTH_CHANGE_ANSWER_RE.test(key) ||
+    BARE_LENGTH_RE.test(key) ||
+    CTA_CONFIRM_ANSWER_RE.test(key)
+  );
+}
+
 /** TRUE when this text is an ANSWER to a question we asked — an option pick, a bare
- *  token, or a colour/filler-only sentence. Such a turn is an instruction about the
- *  video and may never be spoken. Pure. */
+ *  token, a reply to one of the consultant's questions, or a colour/filler-only
+ *  sentence. Such a turn is an instruction about the video and may never be spoken.
+ *  Pure. */
 export function isClientAnswerInstruction(raw: unknown): boolean {
   const key = sentenceKey(raw);
   if (!key) return false;
   // A bare token ("TikTok", "B") is a selection, not a sentence.
   if (!key.includes(' ')) return true;
   if (OPTION_PICK_RE.test(key)) return true;
+  if (isAnswerPhrase(key)) return true;
   const words = key.split(' ').filter(Boolean);
   if (words.every((w) => ANSWER_FILLER_WORDS.has(w) || COLOUR_WORDS.has(w))) return true;
   return false;
+}
+
+/** Words a sentence cannot end on — a strip that leaves one of these behind has cut
+ *  INTO her sentence, not after it. */
+const DANGLING_END_WORDS = new Set([
+  'to', 'the', 'a', 'an', 'and', 'or', 'but', 'for', 'on', 'at', 'in', 'of', 'with', 'by',
+  'from', 'is', 'are', 'was', 'were', 'be', 'my', 'your', 'our', 'their', 'his', 'her',
+  'its', 'this', 'that', 'than', 'then', 'so', 'if', 'as', 'into', 'about', 'like', 'per',
+  'via', 'vs', 'plus', 'also', 'very', 'just', 'we', 'you', 'they', 'i',
+]);
+
+function foldText(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function endsDangling(text: string): boolean {
+  const words = foldText(text).toLowerCase().split(' ').filter(Boolean);
+  if (!words.length) return true;
+  const last = (words[words.length - 1] as string).replace(/^[^a-z0-9]+/, '').replace(/[^a-z0-9'.-]+$/, '');
+  if (!last) return true;
+  return DANGLING_END_WORDS.has(last);
+}
+
+/** STRIP A WELDED CHAT ANSWER OFF HER SENTENCE (owner, Dec 18 — live 30s/15s plans).
+ *  Her brief's closing line was stored with her chat replies welded onto it:
+ *  "Join today- go to EmpireLaunchAI.com TikTok Bottom You pick - it's for a creation
+ *  platform I changed this to 15 seconds Join Today". That is her sentence plus the
+ *  ANSWERS she gave to our questions, and it was accepted as one sentence of her copy
+ *  — so the video spoke "TikTok Bottom You pick…" and her real closing line was lost.
+ *
+ *  A trailing run of answer replies (the conversation turns `answerTurns`, or any
+ *  closed-dictionary answer phrase) is stripped off, repeatedly, until what remains
+ *  is her sentence. A bare platform name only counts as a weld when it directly
+ *  follows her site ("….com TikTok"). A strip that would leave her sentence ending on
+ *  a dangling word is refused. Pure. */
+export function stripWeldedAnswerSuffix(raw: unknown, answerTurns: string[] = []): string {
+  let text = foldText(raw);
+  const turns = answerTurns
+    .map((t) => foldText(t))
+    .filter((t) => t.length > 0)
+    .sort((a, b) => b.length - a.length);
+  for (let pass = 0; pass < 8; pass++) {
+    const lower = text.toLowerCase();
+    let stripped = '';
+    for (const turn of turns) {
+      if (lower.length > turn.length + 1 && lower.endsWith(` ${turn.toLowerCase()}`)) {
+        stripped = text.slice(0, text.length - turn.length).trim();
+        break;
+      }
+    }
+    if (!stripped) {
+      const words = text.split(' ').filter(Boolean);
+      for (let k = 1; k < words.length; k++) {
+        const tail = words.slice(words.length - k).join(' ');
+        if (!isAnswerPhrase(tail)) continue;
+        if (PLATFORM_ANSWER_RE.test(sentenceKey(tail))) {
+          const before = words[words.length - k - 1] ?? '';
+          if (!before.includes('.')) continue;
+        }
+        stripped = words.slice(0, words.length - k).join(' ').trim();
+        break;
+      }
+    }
+    if (!stripped || endsDangling(stripped)) break;
+    text = stripped;
+  }
+  return text;
 }
 
 /** The shortest phrase that counts as "half of her sentence" rather than a
@@ -197,10 +299,19 @@ export function extractClientCopySentences(
     if (turn?.role !== 'user' || typeof turn?.content !== 'string') continue;
     sources.push(turn.content);
   }
+  // THE REPLIES SHE GAVE TO OUR QUESTIONS (owner, Dec 18): a chat answer welded onto
+  // the end of her brief's last sentence ("Join today- go to EmpireLaunchAI.com TikTok
+  // Bottom You pick - it's for a creation platform") is stripped before the sentence
+  // is accepted — see stripWeldedAnswerSuffix.
+  const answerTurns = (input.conversation ?? [])
+    .filter((turn) => turn?.role === 'user' && typeof turn?.content === 'string')
+    .map((turn) => String(turn.content))
+    .filter((content) => isClientAnswerInstruction(content));
   const seen = new Set<string>();
   const out: string[] = [];
   for (const src of sources) {
-    for (const sentence of splitClientSentences(src)) {
+    for (const rawSentence of splitClientSentences(src)) {
+      const sentence = stripWeldedAnswerSuffix(rawSentence, answerTurns);
       const key = sentenceKey(sentence);
       if (!key || seen.has(key)) continue;
       if (sentenceWordCount(sentence) < minWords) continue;
@@ -474,13 +585,21 @@ export function fitClientSentencesToScenes(
   }
 
   // The middle of her copy fills whatever room is left, in her order.
+  // HER ORDER IS KEPT ACROSS SCENES (owner, Dec 18 — live 15s plan): a middle sentence
+  // may never land in a LATER scene than a sentence she wrote AFTER it. The reserved
+  // offer and CTA are already placed, so a middle sentence is only allowed up to the
+  // earliest scene any later sentence of hers sits in. On the live 15s brief this is
+  // what stops "You can spend hundreds doing that." from being pushed into scene 3
+  // behind the offer: it is placed at or before the offer, or dropped WHOLE.
   let cursor = 0;
   for (let i = 0; i < clean.length; i++) {
     if (keep.has(i)) continue;
     const sentence = clean[i] as string;
     const words = sentenceWordCount(sentence);
+    let limit = lastSlot;
+    for (const [j, placedSlot] of slotOf.entries()) if (j > i) limit = Math.min(limit, placedSlot);
     let slot = -1;
-    for (let s = cursor; s <= lastSlot; s++) {
+    for (let s = cursor; s <= limit; s++) {
       if ((room[s] as number) >= words) {
         slot = s;
         break;
