@@ -159,12 +159,31 @@ export function resolveCastForPlan(
  */
 const PERSON_WORDS = /\b(man|woman|men|women|person|people|guy|girl|boy|lady|character|avatar|someone|customer|owner|founder|creator|host|himself|herself|his face|her face|talking head)\b/i;
 
-export function planNamesAPerson(scenes: Array<{ visualPrompt?: string | null }>): boolean {
-  return (scenes || []).some((s) => PERSON_WORDS.test(str(s?.visualPrompt)));
+const VISIBLE_PERSON_WORDS = /\b(man|woman|men|women|person|people|guy|girl|boy|lady|someone|human|portrait|talking head|face|hands|himself|herself|his face|her face)\b/i;
+
+/** A negated mention ("no people", "without a person") is NOT a person in the frame. */
+function withoutNegatedPeople(text: string): string {
+  return text.replace(/\b(?:no|without|never|not)\s+(?:a\s+|any\s+)?(?:people|person|persons|characters?|faces?|humans?|anyone)\b/gi, ' ');
 }
 
-/** THE INSTRUCTION THE PLANNER MUST FOLLOW. Appended to the planner request. */
-export function buildPlannerCastSection(): string {
+/** `visibleOnly` is the GRAPHIC-look check: only words that mean a person is DRAWN in
+ *  the frame — no business nouns ("creator", "customer", "owner", "host") that a clean
+ *  tech UI scene uses for a panel or a card. */
+export function planNamesAPerson(scenes: Array<{ visualPrompt?: string | null }>, opts?: { visibleOnly?: boolean }): boolean {
+  const words = opts?.visibleOnly ? VISIBLE_PERSON_WORDS : PERSON_WORDS;
+  return (scenes || []).some((s) => words.test(withoutNegatedPeople(str(s?.visualPrompt))));
+}
+
+/** THE INSTRUCTION THE PLANNER MUST FOLLOW. Appended to the planner request.
+ *  A GRAPHIC look (owner decision, Dec 21 — clean tech UI + abstract gradient) has NO
+ *  person, NO room and NO cast: the photoreal cast requirement is only for a photoreal
+ *  look, so a graphic plan is never forced back into a photographed person. */
+export function buildPlannerCastSection(look?: { family?: string } | null): string {
+  if (look && look.family === 'graphic') {
+    return `
+
+NO CAST (mandatory — this video is a GRAPHIC look, not a photograph): this video shows NO person and NO room. Every scene's "visualPrompt" describes clean graphic imagery — tech UI panels, abstract gradient shapes, icons, cards, charts — and NEVER a person, a face, hands, a character, an avatar or a room. Do NOT return "cast", "room", "anchorScene", "motionScene" or "motionSceneReason": there is no cast to keep consistent.`;
+  }
   return `
 
 THE CAST (mandatory — the whole point of this video): this video shows ONE person, or at most TWO, and they must be the SAME people in every scene, in the SAME room.

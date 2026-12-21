@@ -110,7 +110,7 @@ const COLOUR_WORDS = new Set([
  *  These are the closed shapes such a reply has. */
 const PLATFORM_ANSWER_RE = /^(?:tiktok|instagram(?:\s+reels?)?|youtube(?:\s+shorts?)?|facebook|snapchat)$/i;
 const CAPTION_POSITION_RE = /^(?:top|bottom|middle|center|spread\s+down(?:\s+the\s+frame)?)$/i;
-const DELEGATION_ANSWER_RE = /^(?:you|u)\s+(?:pick|choose|decide|select|call\s+it)\b/i;
+export const DELEGATION_ANSWER_RE = /^(?:you|u)\s+(?:pick|choose|decide|select|call\s+it)\b/i;
 const LENGTH_CHANGE_ANSWER_RE = /\b(?:change[ds]?|switch(?:ed)?|set|make\s+it|shorten(?:ed)?|cut|trim(?:med)?)\b.*\b\d+\s*(?:seconds?|secs?|minutes?|mins?)\b/i;
 const BARE_LENGTH_RE = /^(?:to\s+)?\d+\s*(?:seconds?|secs?|minutes?|mins?)$/i;
 const CTA_CONFIRM_ANSWER_RE = /^(?:join\s+(?:today|now|us)|yes|no|sure|ok|okay|perfect|sounds\s+good|that(?:'s|\s+is)\s+fine|looks\s+good)$/i;
