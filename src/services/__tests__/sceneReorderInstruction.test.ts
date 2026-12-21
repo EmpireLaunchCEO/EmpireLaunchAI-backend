@@ -24,6 +24,7 @@ import { usageService, WEEKLY_FACELESS_LIMIT } from '../usageService.js';
 import { extractClientCopySentences, isClientAnswerInstruction } from '../clientCopySentences.js';
 import {
   applySceneReorderInstructions,
+  collectSceneReorderInstructions,
   isSceneReorderInstruction,
   parseSceneReorderOp,
 } from '../sceneReorderInstruction.js';
@@ -357,4 +358,31 @@ test('30s live brief + "Switch scene 2 and 3": her five sentences in the new ord
     stubs.restore();
     dbRestore();
   }
+});
+
+// ═══ THE SAME INSTRUCTION ARRIVING TWICE APPLIES ONCE ═══════════════════════════
+test('a reorder instruction that arrives twice (brief + chat turn) applies once', () => {
+  // Live probe on main: "Switch scene 2 and 3" arrived twice — split out of her brief
+  // AND from her chat turn — so the swap ran twice, the order came back to identity and
+  // the scenes were unswitched.
+  const instructions = collectSceneReorderInstructions({
+    brief: `${HER_BRIEF} ${INSTRUCTION}`,
+    conversation: CONVERSATION_REORDER,
+  });
+  assert.equal(instructions.length, 1, `the same op must be collected once: ${JSON.stringify(instructions)}`);
+  assert.ok(/switch scene 2 and 3/i.test(instructions[0]!), `the instruction itself is recorded: ${instructions[0]}`);
+
+  // Handed the repeat directly, the swap still applies ONCE.
+  const twice = applySceneReorderInstructions(scenes, [INSTRUCTION, INSTRUCTION]);
+  assert.deepEqual(twice.perm, [0, 2, 1], 'a repeated swap must not cancel itself out');
+  assert.deepEqual(twice.scenes.map((s) => s.narration), [HOOK, CTA, OFFER]);
+  assert.deepEqual(twice.applied, [INSTRUCTION]);
+
+  // A different phrasing of the same swap is the same op.
+  const reworded = applySceneReorderInstructions(scenes, ['switch scene 2 and 3', 'swap scene 3 with scene 2']);
+  assert.deepEqual(reworded.perm, [0, 2, 1]);
+
+  // Two DIFFERENT ops still both apply, in the order she typed them.
+  const two = applySceneReorderInstructions(scenes, ['switch scene 2 and 3', 'move scene 1 to the end']);
+  assert.deepEqual(two.scenes.map((s) => s.narration), [CTA, OFFER, HOOK]);
 });

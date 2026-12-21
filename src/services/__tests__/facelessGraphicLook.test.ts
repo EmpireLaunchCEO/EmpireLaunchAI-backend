@@ -100,6 +100,13 @@ test('the offered look is read off the assistant turn, not invented', () => {
   assert.equal(extractOfferedLook('For the background I will use a clean tech UI + abstract gradient.'), 'clean tech UI + abstract gradient');
   assert.equal(extractOfferedLook("I'll go with a photoreal creator desk by a window."), 'photoreal creator desk by a window');
   assert.equal(extractOfferedLook('Would you like a warm palette?'), '');
+  // A framing clause before an em dash is not part of the look (live run).
+  assert.equal(
+    extractOfferedLook(
+      'For this one the look will be for the whole clip\u2014clean tech UI/abstract gradients, or bold meme-style patterns.',
+    ),
+    'clean tech UI/abstract gradients, or bold meme-style patterns',
+  );
   assert.equal(lookFamilyOf('clean tech UI + abstract gradient'), 'graphic');
   assert.equal(lookFamilyOf('photoreal cinematic photograph'), 'photoreal');
   assert.equal(lookFamilyOf('bold and premium'), null);

@@ -57,6 +57,10 @@ export function lookFamilyOf(text: unknown): LookFamily | null {
 
 const MAX_LOOK_WORDS = 14;
 
+/** The dash that separates a framing clause from the look itself (em dash, en dash, or
+ *  a spaced hyphen — never the hyphen inside "meme-style"). */
+const DASH_RE = /\s*(?:\u2014|\u2013|\s--\s|\s-\s)\s*/;
+
 /** Strip the chat's framing ("For the background I will use …") and keep the look itself. */
 function cleanLookPhrase(raw: string): string {
   return raw
@@ -89,10 +93,26 @@ export function extractOfferedLook(assistantText: unknown): string {
     // The look itself first (latest framing marker → earliest), the whole sentence last.
     const candidates = slices.reverse().concat(sentence);
     for (const candidate of candidates) {
-      const phrase = cleanLookPhrase(candidate);
-      if (!phrase || !lookFamilyOf(phrase)) continue;
-      if (phrase.split(/\s+/).length > MAX_LOOK_WORDS) continue;
-      return phrase;
+      // A sentence often frames the look after an em dash ("…it will be for the whole
+      // clip\u2014clean tech UI/abstract gradients, or bold meme-style patterns"): the
+      // framing clause before the dash is not part of the look. Try the look side first.
+      const pieces = candidate.split(DASH_RE);
+      let tries: string[] = [candidate];
+      if (pieces.length > 1) {
+        const head = cleanLookPhrase(pieces[0] ?? '');
+        const tail = cleanLookPhrase(pieces.slice(1).join(' '));
+        const headIsLook = !!lookFamilyOf(head);
+        const tailIsLook = !!lookFamilyOf(tail);
+        if (headIsLook && tailIsLook) tries = [candidate, head, tail];
+        else if (headIsLook) tries = [head, candidate, tail];
+        else tries = [tail, candidate, head];
+      }
+      for (const t of tries) {
+        const phrase = cleanLookPhrase(t);
+        if (!phrase || !lookFamilyOf(phrase)) continue;
+        if (phrase.split(/\s+/).length > MAX_LOOK_WORDS) continue;
+        return phrase;
+      }
     }
   }
   return '';
