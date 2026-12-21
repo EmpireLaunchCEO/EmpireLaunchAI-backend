@@ -78,6 +78,7 @@ import { approvedPlanDiffers, buildScriptPreview, planHash, plannedLookFromScene
 // are handed. Words cannot carry a face. See sceneCast.ts.
 import { buildPlannerCastSection, castPromptClause, parseCastPlan, parseStoredCast, planNamesAPerson, resolveCastForPlan, type CastRender, type SceneCast } from './sceneCast.js';
 import { buildPlannerLookSection, resolvePlannedLook, type PlannedLook } from './sceneLook.js';
+import { ttsSpokenForm } from './ttsSpokenForm.js';
 import {
   SINGLE_FRAME_CLAUSE,
   SINGLE_SHOT_CLAUSE,
@@ -8320,6 +8321,14 @@ export async function generateSceneAudio(
     console.warn(`[PIPELINE] narration_hygiene: ${sanitized.reason} before GPT-Audio (scene ${sceneId}): "${String(text).slice(0, 70)}"`);
     text = sanitized.text;
   }
+  // SPOKEN FORM FOR SITE NAMES (owner Dec 21 — render d1faaf09: "dot com" ran together
+  // as ".TOM"). The VOICE gets a spaced spoken form ("Empire Launch AI, dot com");
+  // the stored/previewed script, captions, end card and every QC comparison keep the
+  // real spelling — this string is handed to TTS only and never returned or stored.
+  const spokenText = ttsSpokenForm(text);
+  if (spokenText !== text) {
+    trace(`scene_audio_spoken_form sceneId=${sceneId} original="${String(text).slice(0, 120)}" spoken="${spokenText.slice(0, 140)}"`);
+  }
   // voice:'none' is the NO-voiceover sentinel. The caller never reaches here with
   // it (processScene guards with shouldGenerateSceneNarration), but normalize so
   // resolveVoice (typed 'female'|'male'|undefined) accepts the widened union.
@@ -8374,7 +8383,7 @@ export async function generateSceneAudio(
           // chat about") instead of reading the scene script. Command it to speak
           // ONLY the provided text, word for word.
           { role: 'system', content: readInstr },
-          { role: 'user', content: text },
+          { role: 'user', content: spokenText },
         ],
       }),
       signal: AbortSignal.timeout(90000),
@@ -8409,7 +8418,7 @@ export async function generateSceneAudio(
       method: 'POST',
       headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model, voice: resolveVoice(g, deliveryTone, opts?.voiceId), input: text, response_format: 'mp3',
+        model, voice: resolveVoice(g, deliveryTone, opts?.voiceId), input: spokenText, response_format: 'mp3',
         // gpt-4o-mini-tts supports spoken-delivery instructions (tts-1/tts-1-hd ignore extras).
         ...(model === 'gpt-4o-mini-tts' ? { instructions: readInstr } : {}),
       }),
