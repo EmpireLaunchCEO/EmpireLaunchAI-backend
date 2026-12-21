@@ -30,6 +30,7 @@
  */
 
 import { extractClientIdentity } from './requestedVisuals.js';
+import { isSceneReorderInstruction } from './sceneReorderInstruction.js';
 
 export interface ConversationTurnLike {
   role?: string;
@@ -121,6 +122,10 @@ const CTA_CONFIRM_ANSWER_RE = /^(?:join\s+(?:today|now|us)|yes|no|sure|ok|okay|p
 export function isAnswerPhrase(raw: unknown): boolean {
   const key = sentenceKey(raw);
   if (!key) return false;
+  // A CHAT INSTRUCTION TO REORDER SCENES IS AN INSTRUCTION, NEVER COPY (owner, Dec 21):
+  // "Switch scene 2 and 3" was accepted as one of her lines, listed under "lines that
+  // won't fit" and took copy room, pushing "You can spend hundreds doing that." out.
+  if (isSceneReorderInstruction(key)) return true;
   return (
     PLATFORM_ANSWER_RE.test(key) ||
     CAPTION_POSITION_RE.test(key) ||
