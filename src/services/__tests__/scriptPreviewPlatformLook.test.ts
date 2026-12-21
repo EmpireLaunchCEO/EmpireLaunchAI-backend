@@ -216,7 +216,7 @@ function herPlan(durations: number[]) {
       duration: d,
       visualType: 'still',
       narration: i === 0 ? 'Are you sick and tired of paying for.' : 'Want the look clean and bold? Go to Empirelaunchai.com.',
-      visualPrompt: `Photoreal shot of a laptop on a clean desk, scene ${i + 1}`,
+      visualPrompt: `Clean tech UI panel with a rising chart, scene ${i + 1}`,
     })),
   };
 }
@@ -272,12 +272,15 @@ test('30s on her brief: metadata.platforms stores TikTok and the preview names T
     // 2. THE PREVIEW NAMES IT AND THE PLAN'S OWN LOOK, AFTER THE SCENES.
     const msg = String(preview.chatMessage);
     assert.ok(msg.includes('Platform: TikTok'), `the preview must name her platform: ${JSON.stringify(msg)}`);
-    assert.ok(msg.includes(`Background/look: ${PLAN_LOOK}`), `the preview must name the plan's own look: ${JSON.stringify(msg)}`);
-    assert.equal(msg.includes('clean tech UI'), false, `the chat's promise must never be printed as the look: ${JSON.stringify(msg)}`);
-    assert.equal(msg.includes('abstract gradient'), false, `the chat's promise must never be printed as the look: ${JSON.stringify(msg)}`);
+    const storedScenes = (projectRow.metadata.plan?.scenes ?? projectRow.script) as Array<{ sceneNumber?: number; visualPrompt?: string | null }>;
+    const expectedLook = plannedLookFromScenes(storedScenes)!;
+    assert.ok(msg.includes(`Background/look: ${expectedLook}`), `the preview must name the plan's own look: ${JSON.stringify(msg)}`);
+    assert.equal(msg.includes('For the background I will use'), false, `the chat's sentence must never be printed as the look: ${JSON.stringify(msg)}`);
+    assert.ok(msg.includes('Background/look: Clean tech UI'), `the look line must be the plan's own first prompt: ${JSON.stringify(msg)}`);
+    assert.equal(/cobalt|creator desk/i.test(msg), false, `no photoreal cast may be previewed: ${JSON.stringify(msg)}`);
     const lastSceneAt = Math.max(...HER_FIVE.map((l) => msg.indexOf(`\u201c${l}\u201d`)));
     assert.ok(msg.indexOf('Platform: TikTok') > lastSceneAt, 'the block must come after the scene list');
-    assert.ok(msg.indexOf(`Background/look: ${PLAN_LOOK}`) > lastSceneAt, 'the block must come after the scene list');
+    assert.ok(msg.indexOf('Background/look: ') > lastSceneAt, 'the block must come after the scene list');
 
     // $0: no image, no voice, no Veo, no render, no quota.
     assert.equal(calls.image + calls.voice + calls.veo, 0);

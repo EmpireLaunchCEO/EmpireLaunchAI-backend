@@ -77,6 +77,7 @@ import { approvedPlanDiffers, buildScriptPreview, planHash, plannedLookFromScene
 // picture — not a sentence — is what every other scene's image call and the Veo call
 // are handed. Words cannot carry a face. See sceneCast.ts.
 import { buildPlannerCastSection, castPromptClause, parseCastPlan, parseStoredCast, planNamesAPerson, resolveCastForPlan, type CastRender, type SceneCast } from './sceneCast.js';
+import { buildPlannerLookSection, resolvePlannedLook, type PlannedLook } from './sceneLook.js';
 import {
   SINGLE_FRAME_CLAUSE,
   SINGLE_SHOT_CLAUSE,
@@ -4944,6 +4945,16 @@ export class SceneVideoPipelineService {
     let plannerDetail = '';
     let plannerAttempts = 0;
     let replanDiscarded = false;
+    // THE LOOK THIS VIDEO RENDERS (owner decision, Dec 21 — BUILD the graphic look):
+    // her own style, else the look the chat OFFERED and she delegated back to us
+    // ("You pick…"), else the default clean tech UI + abstract gradient. Faceless
+    // renders the graphic look — no person, no room, no cast. Scene mode keeps its look.
+    const facelessLook: PlannedLook | null = mode === 'faceless'
+      ? resolvePlannedLook({ style: input.style, conversation: input.conversation })
+      : null;
+    if (facelessLook) {
+      trace(`look_resolved project=${projectId} family=${facelessLook.family} source=${facelessLook.source} text="${facelessLook.text.slice(0, 80)}"`);
+    }
     if (!generatedScript) {
       trace(`gpt52_script_start project=${projectId}`);
       try {
@@ -4993,7 +5004,7 @@ Your response must be ONLY that JSON object (no markdown fences, no commentary).
         const plannerBrief = (plannerEssence.internal || plannerEssence.degenerateFallback)
           ? finishedEssenceBrief(plannerEssence)
           : stripInstructionResidue(cleanIdea);
-        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection, castSection: buildPlannerCastSection(), frameSection: buildPlannerSingleFrameSection() });
+        const request = buildPlannerRequest({ cleanIdea: plannerBrief, duration, sceneCount, perScene, constrain: legacyConstrain, toneHint, moodHint, srcHint, componentsSection, timeBudgetSection, actionSection, avatarSection, dictation: buildDictationSection(requested, sceneCount), conversationSection: plannerChatSection, styleSection: facelessLook ? buildPlannerLookSection(facelessLook) : '', castSection: buildPlannerCastSection(facelessLook), frameSection: buildPlannerSingleFrameSection() });
         // FIRST DOOR + SECOND DOOR. The planning call shares one model with the
         // router, whose system prompt asks for a classification object. Production
         // evidence (2026-10-11 a02014a3) shows the model answering with
@@ -5394,7 +5405,8 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     const castPlan = parseCastPlan(generatedScript || {});
     const castResolution = resolveCastForPlan(castPlan, planned);
     const cast: SceneCast | null = castResolution.cast;
-    if (!cast && plannerOutcome.source === 'planner' && planNamesAPerson(planned)) {
+    const planShowsAPerson = planNamesAPerson(planned, facelessLook?.family === 'graphic' ? { visibleOnly: true } : undefined);
+    if (!cast && plannerOutcome.source === 'planner' && planShowsAPerson) {
       plannerOutcome = {
         ...plannerOutcome,
         planned: false,
@@ -5643,7 +5655,7 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // and 3 were asked for no medium at all and came back photoreal.
     // Both are fixed here, on the FINAL plan, after every other visual pass and before
     // anything is persisted or bought — and what was dropped is recorded, never silent.
-    const singleFrameMeta = applySingleFramePlan(planned, input.style);
+    const singleFrameMeta = applySingleFramePlan(planned, facelessLook ? facelessLook.text : input.style);
     if (singleFrameMeta.medium) {
       trace(`visual_medium_declared project=${projectId} text="${singleFrameMeta.medium.text}" family=${singleFrameMeta.medium.family} source=${singleFrameMeta.medium.source}`);
     }
@@ -5834,6 +5846,11 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
     // new order. Each scene moves WHOLE (words, duration, visuals), and the per-scene
     // metadata keyed by scene number moves with it, so nothing downstream disagrees.
     const sceneReorderInstructions = collectSceneReorderInstructions({ brief: cleanIdea, conversation: input.conversation });
+    {
+      const turns = input.conversation ?? [];
+      const lastUser = [...turns].reverse().find((t) => t?.role === 'user' && typeof t?.content === 'string');
+      trace(`scene_reorder_probe project=${projectId} instructions=${sceneReorderInstructions.length} conversation=${turns.length} lastUser="${String(lastUser?.content ?? '').slice(0, 120)}" lastUserIsReorder=${isSceneReorderInstruction(lastUser?.content)}`);
+    }
     if (sceneReorderInstructions.length) {
       const reorder = applySceneReorderInstructions(planned, sceneReorderInstructions);
       if (reorder.perm) {

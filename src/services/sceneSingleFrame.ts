@@ -128,7 +128,7 @@ function splitBeats(text: string): string[] {
 function isMediumDeclaration(sentence: string): boolean {
   const s = sentence.trim();
   if (!s || s.split(/\s+/).length > 12) return false;
-  return /illustrat|cartoon|anime|comic|painterly|watercolou?r|vector|line[- ]?art|claymation|stop[-\s]?motion|pixel art|\b2d\b|\b3d\b|photoreal|photo[-\s]?real|realistic|live[-\s]?action|cinematic/i.test(s);
+  return /illustrat|cartoon|anime|comic|painterly|watercolou?r|vector|line[- ]?art|claymation|stop[-\s]?motion|pixel art|\b2d\b|\b3d\b|photoreal|photo[-\s]?real|realistic|live[-\s]?action|cinematic|\bgraphics?\b|abstract|gradient|\bui\b|interface|infographic|clean tech/i.test(s);
 }
 
 /**
@@ -193,7 +193,7 @@ export interface VisualMedium {
   source: 'plan' | 'request';
 }
 
-const ILLUSTRATION_WORDS = /illustrat|cartoon|anime|comic|painterly|paint(?:ed|ing)|watercolou?r|vector|line[-\s]?art|claymation|stop[-\s]?motion|pixel art|cel[-\s]?shad|\b2d\b|flat art/i;
+const ILLUSTRATION_WORDS = /illustrat|cartoon|anime|comic|painterly|paint(?:ed|ing)|watercolou?r|vector|line[-\s]?art|claymation|stop[-\s]?motion|pixel art|cel[-\s]?shad|\b2d\b|flat art|\bgraphics?\b|abstract|gradient|\bui\b|interface|infographic|\bicons?\b|diagram|flat[- ]?design|clean tech/i;
 const PHOTOREAL_WORDS = /photoreal|photo[-\s]?real|realistic|live[-\s]?action|photograph|dslr|\b8k\b/i;
 
 function mediumFamily(text: string): VisualMediumFamily {
