@@ -13,6 +13,10 @@ import { applyFlashTimingToOverlaySpec, buildBulletOverlayLines, distributeBulle
 // halves as whole lines. See clientCopySentences.ts.
 import { enforceWholeClientSentences, extractClientCopySentences, isClientAnswerInstruction, isFormatAskText, isFragmentOfClientSentence, narrationIsWholeSentences, narrationSpeaksSentence, sentenceKey, splitClientSentences, stripWeldPrefix } from './clientCopySentences.js';
 import { condenseScriptToFit, condensedToFitNotice } from './condenseToFit.js';
+// HER CHAT INSTRUCTION TO REORDER SCENES IS HONOURED (owner, Dec 21 — live 15s plan):
+// "Switch scene 2 and 3" came back unswitched and was listed under "lines that won't
+// fit". See sceneReorderInstruction.ts.
+import { applySceneReorderInstructions, collectSceneReorderInstructions, isSceneReorderInstruction, sceneNumberRemap } from './sceneReorderInstruction.js';
 // HER OBVIOUS TYPOS ARE FIXED, AND SHE IS SHOWN THE FIX (owner decision, Dec 11 —
 // roadmap 108): the brief is corrected before the planner, so the corrected words are the
 // words previewed, spoken and captioned. See clientTypoPass.ts.
@@ -2871,6 +2875,9 @@ export function buildComponentInventory(input: ComponentInventoryInput): string[
     // line to speak. It used to survive as a component (welded onto her last sentence)
     // and could be voiced.
     if (isFormatAskText(v)) return;
+    // A REORDER INSTRUCTION IS NOT A COMPONENT (owner, Dec 21): "Switch scene 2 and 3"
+    // is an instruction about the plan, never something to show or say.
+    if (isSceneReorderInstruction(v)) return;
     // A COMPONENT IS NEVER HALF A CLIENT SENTENCE (owner, Dec 11 — run e23c62c9).
     // "Save time and money." is a comma-cut of "Save time and money, get more done
     // without doing a lot!"; the planner spoke the half. The whole sentence is
@@ -5816,6 +5823,43 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       componentsFailure,
       missingComponents: qc.missingComponents,
     });
+    // ── HER CHAT INSTRUCTION TO REORDER SCENES IS HONOURED (owner, Dec 21) ──────────
+    // "Switch scene 2 and 3" typed in the chat came back unswitched — and the sentence
+    // itself was accepted as one of her lines, listed under "lines that won't fit" and
+    // took copy room, pushing "You can spend hundreds doing that." out. The instruction
+    // is now filtered out of her copy (isAnswerPhrase) and APPLIED here, on the FINAL
+    // plan: after the copy fit and the condense (both of which keep her own sentence
+    // order) and before the approved plan, the dropped list and the scene rows are
+    // written — so the script she approves, the preview and the render all follow the
+    // new order. Each scene moves WHOLE (words, duration, visuals), and the per-scene
+    // metadata keyed by scene number moves with it, so nothing downstream disagrees.
+    const sceneReorderInstructions = collectSceneReorderInstructions({ brief: cleanIdea, conversation: input.conversation });
+    if (sceneReorderInstructions.length) {
+      const reorder = applySceneReorderInstructions(planned, sceneReorderInstructions);
+      if (reorder.perm) {
+        planned.splice(0, planned.length, ...reorder.scenes);
+        const toNew = sceneNumberRemap(reorder.perm);
+        for (const span of spanPlans) {
+          span.sceneNumbers = (span.sceneNumbers ?? []).map(toNew);
+          for (const w of span.windows ?? []) w.sceneNumber = toNew(w.sceneNumber);
+        }
+        motionWindowByScene.clear();
+        for (const span of spanPlans) for (const w of span.windows ?? []) motionWindowByScene.set(w.sceneNumber, w);
+        if (slotFit.report) for (const g of slotFit.report.grown ?? []) g.sceneNumber = toNew(g.sceneNumber);
+        for (let i = 0; i < narrationRolesFinal.length; i++) narrationRolesFinal[i] = planned[i]?.narrationRole || 'narrator';
+        if (cast) {
+          cast.anchorScene = toNew(cast.anchorScene);
+          if (typeof cast.motionScene === 'number') cast.motionScene = toNew(cast.motionScene);
+        }
+        clientCopySilentScenes = clientCopySilentScenes.map(toNew);
+        if (condensedFit) {
+          condensedFit.lines = reorder.perm.map((i) => condensedFit!.lines[i] as string);
+          if (condensedFit.trimmedClauses) condensedFit.trimmedClauses = condensedFit.trimmedClauses.map((t) => ({ ...t, scene: toNew(t.scene) }));
+        }
+        trace(`scene_reorder project=${projectId} applied=[${reorder.applied.join(' | ')}] order=[${reorder.perm.map((i) => i + 1).join(',')}] — her chat instruction reorders the final plan (words, durations, visuals)`);
+      }
+      for (const s of reorder.skipped) trace(`scene_reorder_skipped project=${projectId} instruction="${s.instruction}" why=${s.reason}`);
+    }
     // WHAT SHE HEARS, AND WHAT DID NOT FIT (owner, Dec 11 — run e23c62c9). `spoken` is
     // read back off the FINAL plan (a later pass can change a line), so the record can
     // never contradict the delivered video. Every sentence of hers is either spoken or
