@@ -168,26 +168,51 @@ export function isSceneReorderInstruction(raw: unknown): boolean {
   return parseSceneReorderOp(raw) !== null;
 }
 
+/** A canonical key for a parsed op. The SAME instruction can arrive twice — once split
+ *  out of her brief and once from her chat turn (live probe: instructions=2 for one
+ *  "Switch scene 2 and 3") — and applying a swap twice puts the order back where it
+ *  started. Deduping by the op (not by the text) means it applies ONCE; "switch scene 2
+ *  and 3" and "switch scene 3 and 2" are the same swap. Pure. */
+export function sceneReorderOpKey(op: SceneReorderOp): string {
+  if (op.kind === 'swap') return `swap:${Math.min(op.a, op.b)}:${Math.max(op.a, op.b)}`;
+  if (op.kind === 'move-before') return `move-before:${op.from}:${op.before}`;
+  if (op.kind === 'move-after') return `move-after:${op.from}:${op.after}`;
+  if (op.kind === 'move-to') return `move-to:${op.from}:${op.to}`;
+  return 'reverse';
+}
+
 /** Every reorder instruction she typed, in the order she typed it: the user turns of
- *  her chat, and her brief's own sentences (a reorder typed into the brief). Pure. */
+ *  her chat, and her brief's own sentences (a reorder typed into the brief). One entry
+ *  per distinct operation — a repeat of the same op is dropped. Pure. */
 export function collectSceneReorderInstructions(input: {
   brief?: string | null;
   conversation?: Array<{ role?: string; content?: unknown }> | null;
 }): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
+  const addText = (text: string): void => {
+    const op = parseSceneReorderOp(text);
+    if (!op) return;
+    const key = sceneReorderOpKey(op);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
   const add = (raw: string): void => {
     const text = String(raw ?? '').trim();
     if (!text) return;
-    if (parseSceneReorderOp(text)) {
-      if (!out.some((o) => o.toLowerCase() === text.toLowerCase())) out.push(text);
-      return;
-    }
     // A brief sentence may carry the instruction after a full stop ("…EmpireLaunchAI.com
-    // Switch scene 2 and 3"): try each sentence of the text on its own.
+    // Switch scene 2 and 3"): try each sentence of the text on its own FIRST, so the
+    // recorded instruction is the sentence she typed and not her whole brief.
+    let found = false;
     for (const part of text.split(/\r?\n|(?<=[.!?])\s+/)) {
       const p = part.trim();
-      if (p && parseSceneReorderOp(p) && !out.some((o) => o.toLowerCase() === p.toLowerCase())) out.push(p);
+      if (p && parseSceneReorderOp(p)) {
+        addText(p);
+        found = true;
+      }
     }
+    if (!found && parseSceneReorderOp(text)) addText(text);
   };
   add(String(input.brief ?? ''));
   for (const turn of input.conversation ?? []) {
@@ -258,11 +283,17 @@ export function applySceneReorderInstructions<T extends { sceneNumber?: number |
   let order = Array.from({ length: n }, (_, i) => i);
   const applied: string[] = [];
   const skipped: Array<{ instruction: string; reason: string }> = [];
+  const seenOps = new Set<string>();
   for (const raw of instructions ?? []) {
     const text = String(raw ?? '').trim();
     if (!text) continue;
     const op = parseSceneReorderOp(text);
     if (!op) continue;
+    // The same op handed in twice (her brief AND her chat turn) applies ONCE — a swap
+    // applied twice is a no-op and the scenes came back unswitched.
+    const key = sceneReorderOpKey(op);
+    if (seenOps.has(key)) continue;
+    seenOps.add(key);
     if (n < 2) {
       skipped.push({ instruction: text, reason: 'the plan has fewer than two scenes to reorder' });
       continue;
