@@ -83,6 +83,26 @@ if (!fs.existsSync(FLAT_ART)) {
 const DENSE = path.join(TMP, 'photoreal.png');
 if (!fs.existsSync(DENSE)) ff(['-f', 'lavfi', '-i', 'testsrc2=s=1024x1792:rate=1,noise=alls=90:allf=t+u', '-frames:v', '1', DENSE]);
 
+/** HER scene 1 still, real render d1faaf09 (live 55974c3, 15s, graphic look): ONE phone-UI
+ *  illustration. The phone's own screen edge sits at 21% of the frame — an internal line,
+ *  not a panel gutter. */
+const GRAPHIC_PHONE = path.join(process.cwd(), 'src', 'services', '__tests__', 'fixtures', 'd1faaf09-scene1-graphic-phone.jpg');
+
+/** The same illustration with the screen edge that got it rejected: a flat dark screen
+ *  top under a brighter bezel band, its crisp top edge at 21% of the frame (row 132/640,
+ *  on the 1/4 panel-grid step) — measured on the rejected still as `row at 21% of the
+ *  frame, 10.61× the frame's edge energy`, uniform line 0.25, step 56.5. The line belongs
+ *  to the phone: it stops at the phone's sides and the frame's outer margins stay flat. */
+const PHONE_SCREEN_EDGE = path.join(TMP, 'phone-screen-edge.png');
+if (!fs.existsSync(PHONE_SCREEN_EDGE)) {
+  ff(['-i', GRAPHIC_PHONE, '-vf',
+    'scale=1024:1792,'
+    + 'drawbox=x=60:y=290:w=904:h=78:c=0x505a78:t=fill,'
+    + 'drawbox=x=60:y=370:w=904:h=130:c=0x1a2030:t=fill,'
+    + 'drawbox=x=140:y=372:w=744:h=6:c=0x8894b8:t=fill',
+    '-frames:v', '1', PHONE_SCREEN_EDGE]);
+}
+
 // ─── HER REAL PLAN (project a8f11132, verbatim from the DB, trimmed to the scene body) ──
 const HER_SCENE_1 = 'Stylized 2D illustration animation, vertical 9:16. A young creator slumped on a couch in a small apartment living room, cool muted blues/greys. Close-up over-the-shoulder on their phone: a generic content tool shows a frustrating pop-up modal (no readable text) with a prominent locked feature and a credit-card icon, implying "buy more credits." Their thumb hovers, then drops; shoulders tense, brows furrowed. Subtle jittery motion lines and dim lamp light emphasize stress. Background stays the same couch setting for continuity.';
 const HER_SCENE_2 = 'Same stylized character on the same couch, camera widens to show their full posture shifting forward with purpose. Phone screen now shows a clean, generic AI creation interface (no readable text): the character taps a bright "generate" button, then a fast animated progress ring spins. Quick montage within the phone: thumbnail tiles rapidly populate into a grid, clearly suggesting many short vertical videos. The room lighting begins to warm slightly, stress lines fade, and the character\'s expression softens into relief.';
@@ -184,6 +204,26 @@ test('A COLLAGE IS REJECTED AND ONE PICTURE PASSES — measured on the artefact'
   const split = await inspectStillFrame(SPLIT);
   assert.equal(split.ok, false, 'the split screen passed as one picture');
   assert.match(String(split.reason), /gutter/);
+});
+
+test('A LINE INSIDE ONE ILLUSTRATION IS NOT A PANEL GUTTER — her real graphic-look still (d1faaf09) passes', async () => {
+  // THE REAL STILL: the phone-UI illustration the graphic look draws. One picture.
+  const real = await inspectStillFrame(GRAPHIC_PHONE);
+  assert.equal(real.ok, true, `her real graphic-look still was rejected: ${real.reason || JSON.stringify(real.seams)}`);
+  assert.deepEqual(real.seams, []);
+
+  // THE SAME STILL with the phone's screen edge at 21% of the frame — the measurement that
+  // refused scene 1 of render d1faaf09 and cost its Veo window: the edge is strong, the
+  // line is flat, and there is a real brightness step across it. It is still ONE picture:
+  // the line stops at the phone's sides and never reaches the frame's edges.
+  const screenEdge = await inspectStillFrame(PHONE_SCREEN_EDGE);
+  assert.equal(screenEdge.ok, true, `a phone screen edge inside one illustration was called a split panel: ${screenEdge.reason || JSON.stringify(screenEdge.seams)}`);
+  assert.deepEqual(screenEdge.seams, []);
+
+  // AND THE CHECK STILL FAILS ON A REAL GUTTER (above): a collage and a split screen are
+  // refused, so this is a narrowing of the gutter test, not a switch-off.
+  assert.equal((await inspectStillFrame(COLLAGE)).ok, false);
+  assert.equal((await inspectStillFrame(SPLIT)).ok, false);
 });
 
 test('THE MEDIUM IS HONOURED OR REFUSED — and only refused on a decisive reading', async () => {

@@ -286,6 +286,11 @@ const SEAM_RATIO = 8;
 const SEAM_LINE_UNIFORMITY_MAX = 0.32;
 /** …and it separates two pictures, so there is a real brightness step across it. */
 const SEAM_STEP_MIN = 20;
+/** A panel gutter runs EDGE TO EDGE: the outer 4% of the frame on each side of the seam
+ *  still carries the line. A contour inside one illustration — a phone's screen edge, a
+ *  horizon, a table top — stops where its object ends and leaves the margins continuous. */
+const SEAM_EDGE_REACH_BAND = 0.04;
+const SEAM_EDGE_REACH_FLOOR = 6;
 /** Below this share of flat pixels the frame is decisively photographic. */
 export const PHOTOREAL_FLAT_RATIO = 0.1;
 
@@ -341,6 +346,29 @@ export async function inspectStillFrame(filePath: string): Promise<StillFrameRep
       const value = edge[i];
       if (value < SEAM_ABS_FLOOR || value < med * SEAM_RATIO) continue;
       if (!onGrid(i / len)) continue;
+      // EDGE TO EDGE: a gutter crosses the whole frame. Measure the line's own edge at each
+      // step along it (allowing ±2 px so a slightly bowed line still counts) and require it
+      // to be present in BOTH outer margins. A line that belongs to one object inside the
+      // picture (the phone's screen edge) stops short of the frame's edges.
+      const lineLen = axis === 'row' ? W : H;
+      const perpLen = axis === 'row' ? H : W;
+      const edgeAt = (k: number): number => {
+        let best = 0;
+        for (let d = -2; d <= 2; d++) {
+          const j = Math.min(perpLen - 2, Math.max(0, i + d));
+          const e = axis === 'row' ? Math.abs(g(k, j) - g(k, j + 1)) : Math.abs(g(j, k) - g(j + 1, k));
+          if (e > best) best = e;
+        }
+        return best;
+      };
+      const band = Math.max(2, Math.round(lineLen * SEAM_EDGE_REACH_BAND));
+      const marginEdge = (from: number, to: number): number => {
+        const vals: number[] = [];
+        for (let k = from; k < to; k++) vals.push(edgeAt(k));
+        return median(vals);
+      };
+      if (marginEdge(0, band) < SEAM_EDGE_REACH_FLOOR) continue;
+      if (marginEdge(lineLen - band, lineLen) < SEAM_EDGE_REACH_FLOOR) continue;
       // The line itself: values ALONG the seam (a gutter is one flat colour).
       const line: number[] = [];
       for (let k = 0; k < (axis === 'row' ? W : H); k++) line.push(axis === 'row' ? g(k, i) : g(i, k));
