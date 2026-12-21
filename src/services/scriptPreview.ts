@@ -81,6 +81,28 @@ export function scriptLinesFromScenes(
     }));
 }
 
+/** The look the video will ACTUALLY render, read off the plan's own scenes (the
+ *  visualPrompts the worker will read) — never the chat's promise (owner, Dec 21: the
+ *  chat said "clean tech UI + abstract gradient" while the plan was a photoreal creator
+ *  desk scene). The establishing scene's prompt, shortened to one readable line. */
+export function plannedLookFromScenes(
+  scenes: Array<{ sceneNumber?: number | null; visualPrompt?: string | null }>,
+  maxChars = 200,
+): string | null {
+  const ordered = scenes
+    .slice()
+    .sort((a, b) => Number(a?.sceneNumber ?? 0) - Number(b?.sceneNumber ?? 0));
+  for (const s of ordered) {
+    const v = String(s?.visualPrompt ?? '').replace(/\s+/g, ' ').trim();
+    if (!v) continue;
+    if (v.length <= maxChars) return v;
+    const cut = v.slice(0, maxChars);
+    const at = cut.lastIndexOf(' ');
+    return `${(at > 40 ? cut.slice(0, at) : cut).replace(/[\s,;:.\u2014\u2013-]+$/, '')}\u2026`;
+  }
+  return null;
+}
+
 /** The fingerprint of a script: every scene's number, length and exact words. A plan
  *  that differs in any of them is a different video. */
 export function planHash(lines: PlannedLine[]): string {
@@ -148,6 +170,10 @@ export function previewChatMessage(input: {
   condensed?: { lines: string[]; original: string[]; trimmed?: Array<{ scene: number; removed: string }> } | null;
   /** The obvious typos corrected in her copy before this plan, so the turn says so. */
   typoFixes?: TypoFix[];
+  /** Where the video is for, from her chat answer (metadata.platforms). */
+  platforms?: string[];
+  /** The look the plan really renders, read off the plan's own scenes. */
+  look?: string | null;
 }): string {
   // ONE LIST, IN SCENE ORDER: a silent scene is named WHERE IT HAPPENS, never appended
   // after the last spoken scene (the listing used to read Scene 1, 2, 3, 5, then 4).
@@ -167,6 +193,16 @@ export function previewChatMessage(input: {
   ];
   for (const l of ordered) {
     parts.push(l.line ? `Scene ${l.scene}: \u201c${l.line}\u201d` : `Scene ${l.scene}: (no words)`);
+  }
+  // AFTER THE SCRIPT, WHAT THE VIDEO WILL ACTUALLY USE (owner, Dec 21): the platform
+  // from her own chat answer and the look read off the plan's own scenes — never the
+  // chat's promise. Nothing is claimed that the plan does not carry.
+  const platforms = (input.platforms ?? []).map((p) => String(p ?? '').trim()).filter(Boolean);
+  const look = String(input.look ?? '').replace(/\s+/g, ' ').trim();
+  if (platforms.length || look) {
+    parts.push('');
+    if (platforms.length) parts.push(`Platform: ${platforms.join(', ')}`);
+    if (look) parts.push(`Background/look: ${look}`);
   }
   if (condensed) {
     // HER ORIGINAL WORDING, BESIDE THE SHORTENED LINES, SO SHE CAN COMPARE (owner, Dec 18).
@@ -217,6 +253,8 @@ export function buildScriptPreview(input: {
   endFlash: EndFlashSpec | null;
   condensed?: { lines: string[]; original: string[]; trimmed?: Array<{ scene: number; removed: string }> } | null;
   typoFixes?: TypoFix[];
+  platforms?: string[];
+  look?: string | null;
 }): ScriptPreview {
   const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
   const silentScenes = input.silentScenes ?? spokenLines.filter((l) => !l.line).map((l) => l.scene);
@@ -242,6 +280,8 @@ export function buildScriptPreview(input: {
       endFlash: input.endFlash,
       condensed: input.condensed ?? null,
       typoFixes: input.typoFixes ?? [],
+      platforms: input.platforms ?? [],
+      look: input.look ?? null,
     }),
   };
 }
