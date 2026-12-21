@@ -159,14 +159,21 @@ test('the plan now speaks her whole sentences, in her order, and names what did 
     'her offer was dropped — the video would never say what she sells',
   );
   assert.ok(out.spoken.includes('EmpireLaunchAi gives you 60 faceless videos a month, plus unlimited edits of your own videos.'));
-  // What went is the rest of the MIDDLE of her copy.
+  // What went is the rest of the MIDDLE of her copy. "Spending hundreds to accomplish
+  // tasks." is the one dropped instead of "Stop wasting hours doing it all!" because
+  // her order is kept ACROSS SCENES (owner, Dec 18): the offer is already in scene 2,
+  // so a sentence she wrote before the offer may not be pushed into scene 3 behind it.
   assert.deepEqual(out.dropped, [
-    'Stop wasting hours doing it all!',
+    'Spending hundreds to accomplish tasks.',
     'Pay a low monthly fee, type in what I want and the video is made.',
     'Edits- upload your video and it cuts the gaps and pauses!',
     'Save time and money, get more done without doing a lot!',
   ]);
   assert.equal(out.spoken.length, 4);
+  // Her order is kept in the plan itself, not just in the spoken list.
+  const sceneOf = (sentence: string) => out.script.findIndex((sc) => narrationIsWholeSentences(sc.narration, HER_SENTENCES) && splitClientSentences(sc.narration).includes(sentence));
+  const placed = out.spoken.map((s) => sceneOf(s));
+  assert.deepEqual(placed, [...placed].sort((a, b) => a - b), 'a sentence of hers sits behind one she wrote later');
   // Nothing vanished: spoken + dropped is every sentence she wrote, once each.
   assert.deepEqual([...out.spoken, ...out.dropped].sort(), [...HER_SENTENCES].sort());
 });

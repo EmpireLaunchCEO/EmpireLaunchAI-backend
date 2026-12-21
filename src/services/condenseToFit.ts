@@ -37,7 +37,15 @@
  * Zero media calls. Pure guards, exported so a $0 fixture can assert them.
  */
 
-import { OFFER_RE, closingCtaIndex, sentenceKey, splitClientSentences } from './clientCopySentences.js';
+import {
+  OFFER_RE,
+  closingCtaIndex,
+  isAnswerPhrase,
+  isClientAnswerInstruction,
+  sentenceKey,
+  splitClientSentences,
+  stripWeldedAnswerSuffix,
+} from './clientCopySentences.js';
 import { extractClientIdentity } from './requestedVisuals.js';
 
 /** The same speaking rate the whole-sentence fit uses (clientCopySentences.ts). */
@@ -132,6 +140,27 @@ export function spokenWordCount(line: unknown): number {
     .filter((w) => /[a-z0-9]/i.test(w)).length;
 }
 
+/** HER COPY AS THE CONDENSE MAY READ IT (owner, Dec 18 — live 30s/15s plans). A chat
+ *  answer welded onto one of her sentences ("Join today- go to EmpireLaunchAI.com
+ *  TikTok Bottom You pick - it's for a creation platform") is stripped off before the
+ *  sentence is accepted, and a sentence that IS an answer ("You pick - it's for a
+ *  creation platform", "I changed this to 15 seconds", "Join Today") is never her copy
+ *  — otherwise her real closing line is lost and the answer becomes an "offer" (the
+ *  number in "I changed this to 15 seconds" made the whole condense refuse). Pure. */
+export function cleanCondenseSentences(sentences: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of sentences ?? []) {
+    const sentence = stripWeldedAnswerSuffix(String(raw ?? ''));
+    const key = sentenceKey(sentence);
+    if (!key || seen.has(key)) continue;
+    if (isClientAnswerInstruction(sentence)) continue;
+    seen.add(key);
+    out.push(sentence);
+  }
+  return out;
+}
+
 /** How many words each scene has room for at 3 words a second. */
 export function sceneWordRooms(durations: number[], wordsPerSec = CONDENSE_WORDS_PER_SEC): number[] {
   const wps = wordsPerSec > 0 ? wordsPerSec : CONDENSE_WORDS_PER_SEC;
@@ -211,7 +240,7 @@ export function condenseGuards(input: {
   const failures: string[] = [];
   const lines = (input.lines ?? []).map((l) => String(l ?? '').replace(/\s+/g, ' ').trim());
   const durations = input.durations ?? [];
-  const sentences = (input.sentences ?? []).filter((s) => sentenceKey(s).length > 0);
+  const sentences = cleanCondenseSentences((input.sentences ?? []).filter((s) => sentenceKey(s).length > 0));
   const copyText = sentences.join(' ');
   const copyLower = copyText.toLowerCase();
   const candidate = lines.join(' ');
@@ -224,6 +253,11 @@ export function condenseGuards(input: {
   }
   lines.forEach((l, i) => {
     if (!l) failures.push(`scene ${i + 1} says nothing`);
+    // A CHAT ANSWER IS NEVER A LINE (owner, Dec 18 — live 30s/15s plans). Neither a
+    // reply to one of our questions ("You pick - it's for a creation platform") nor
+    // her sentence with that reply welded onto it may be spoken.
+    if (l && isAnswerPhrase(l)) failures.push(`scene ${i + 1} is a chat answer, not her copy: "${l}"`);
+    if (l && stripWeldedAnswerSuffix(l) !== l) failures.push(`scene ${i + 1} has a chat answer welded onto her line: "${l}"`);
   });
 
   // 2. HER CLOSING CTA IS VERBATIM AND LAST.
@@ -520,7 +554,7 @@ export function trimOverBudgetAtClause(input: {
   sentences: string[];
   wordsPerSec?: number;
 }): { lines: string[]; trims: Array<{ scene: number; removed: string }> } | null {
-  const sentences = (input.sentences ?? []).filter((s) => sentenceKey(s).length > 0);
+  const sentences = cleanCondenseSentences((input.sentences ?? []).filter((s) => sentenceKey(s).length > 0));
   const ctaIdx = closingCtaIndex(sentences);
   const cta = ctaIdx !== undefined ? sentences[ctaIdx].replace(/\s+/g, ' ').trim() : undefined;
   const rooms = sceneWordRooms(input.durations, input.wordsPerSec);
@@ -564,14 +598,17 @@ export async function condenseScriptToFit(input: {
   wordsPerSec?: number;
   callModel: (request: string) => Promise<any>;
 }): Promise<CondenseResult> {
-  const original = input.sentences.slice();
+  const original = cleanCondenseSentences(input.sentences.slice());
+  // HER COPY, CLEANED: a chat answer welded onto a sentence (or an answer turn) is
+  // never sent to the editor as her copy (owner, Dec 18 — live 30s/15s plans).
+  const work = { ...input, sentences: original };
   const guard = (lines: string[]) => condenseGuards({ lines, durations: input.durations, sentences: original, wordsPerSec: input.wordsPerSec });
   let failures: string[] = [];
   let lines: string[] | null = null;
   let lastCandidate: string[] | null = null;
   let attempts = 0;
   let trimmedClauses: Array<{ scene: number; removed: string }> = [];
-  let request = buildCondenseRequest(input);
+  let request = buildCondenseRequest(work);
   for (let i = 0; i < 2; i++) {
     attempts += 1;
     let reply: any;
@@ -581,12 +618,12 @@ export async function condenseScriptToFit(input: {
       return { ok: false, original, attempts, reason: `the editor call failed: ${e?.message || e}`, failures };
     }
     const candidate = parseCondenseLines(reply);
-    if (!candidate) { failures = ['the editor returned no lines']; request = `${buildCondenseRequest(input)}\n\nYour last answer had no "script.lines" array. Return ONLY {"script":{"lines":["…"]}}`; continue; }
+    if (!candidate) { failures = ['the editor returned no lines']; request = `${buildCondenseRequest(work)}\n\nYour last answer had no "script.lines" array. Return ONLY {"script":{"lines":["…"]}}`; continue; }
     lastCandidate = candidate;
     const g = guard(candidate);
     if (g.ok) { lines = candidate; failures = []; break; }
     failures = g.failures;
-    request = `${buildCondenseRequest(input)}\n\nYOUR LAST ANSWER WAS REJECTED. Fix every one of these and return the corrected {"script":{"lines":["…"]}}:\n- ${g.failures.join('\n- ')}`;
+    request = `${buildCondenseRequest(work)}\n\nYOUR LAST ANSWER WAS REJECTED. Fix every one of these and return the corrected {"script":{"lines":["…"]}}:\n- ${g.failures.join('\n- ')}`;
   }
   // A CANDIDATE ONE OR TWO WORDS OVER ITS SCENE BUDGET GETS A REPAIR, NOT A REFUSAL
   // (Dec 18 — her live 10s plan: scene 2 was 13 words for a 12-word scene and the
