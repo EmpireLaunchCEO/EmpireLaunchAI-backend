@@ -174,6 +174,8 @@ export function previewChatMessage(input: {
   platforms?: string[];
   /** The look the plan really renders, read off the plan's own scenes. */
   look?: string | null;
+  /** Where she said the captions sit (metadata.captions.placement), already a label. */
+  captions?: string | null;
 }): string {
   // ONE LIST, IN SCENE ORDER: a silent scene is named WHERE IT HAPPENS, never appended
   // after the last spoken scene (the listing used to read Scene 1, 2, 3, 5, then 4).
@@ -199,10 +201,14 @@ export function previewChatMessage(input: {
   // chat's promise. Nothing is claimed that the plan does not carry.
   const platforms = (input.platforms ?? []).map((p) => String(p ?? '').trim()).filter(Boolean);
   const look = String(input.look ?? '').replace(/\s+/g, ' ').trim();
-  if (platforms.length || look) {
+  const captions = String(input.captions ?? '').replace(/\s+/g, ' ').trim();
+  if (platforms.length || look || captions) {
     parts.push('');
     if (platforms.length) parts.push(`Platform: ${platforms.join(', ')}`);
     if (look) parts.push(`Background/look: ${look}`);
+    // WHERE HER CAPTIONS SIT (owner, Dec 21): read off the same plan record the
+    // render reads, so what the preview says is what the delivered file carries.
+    if (captions) parts.push(`Captions: ${captions}`);
   }
   if (condensed) {
     // HER ORIGINAL WORDING, BESIDE THE SHORTENED LINES, SO SHE CAN COMPARE (owner, Dec 18).
@@ -255,6 +261,7 @@ export function buildScriptPreview(input: {
   typoFixes?: TypoFix[];
   platforms?: string[];
   look?: string | null;
+  captions?: string | null;
 }): ScriptPreview {
   const spokenLines = input.spokenLines.slice().sort((a, b) => a.scene - b.scene);
   const silentScenes = input.silentScenes ?? spokenLines.filter((l) => !l.line).map((l) => l.scene);
@@ -282,6 +289,7 @@ export function buildScriptPreview(input: {
       typoFixes: input.typoFixes ?? [],
       platforms: input.platforms ?? [],
       look: input.look ?? null,
+      captions: input.captions ?? null,
     }),
   };
 }

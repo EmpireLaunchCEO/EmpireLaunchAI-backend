@@ -375,6 +375,13 @@ export function assTime(seconds: number): string {
   return `${h}:${pad(m)}:${pad(s)}.${pad(cs)}`;
 }
 
+export interface BuildAssOptions {
+  /** How far a BOTTOM caption sits above the bottom edge, as a fraction of the
+   *  frame height. Default 0.08 (EDIT's own bottom band, unchanged). Faceless
+   *  passes 0.16 so the words clear TikTok's UI. */
+  bottomMarginFraction?: number;
+}
+
 /**
  * The .ass document: one style built ONLY from allowlist constants, and one
  * Dialogue line per cue. PlayRes matches the video so the font size in pixels
@@ -394,14 +401,19 @@ export function buildAssDocument(
   style: CaptionStyle,
   videoWidth: number,
   videoHeight: number,
+  options: BuildAssOptions = {},
 ): string {
   const width = Math.max(1, Math.round(videoWidth || 1080));
   const height = Math.max(1, Math.round(videoHeight || 1920));
   const fontSize = Math.max(16, Math.round(height * style.size.heightFraction));
   const outline = Math.max(2, Math.round(fontSize * 0.06));
-  const marginV = Math.round(height * 0.08);
-  const marginH = Math.round(width * 0.06);
   const placement = style.placement?.key ?? DEFAULT_CAPTION_PLACEMENT;
+  const bottomFraction =
+    Number.isFinite(Number(options.bottomMarginFraction)) && Number(options.bottomMarginFraction) > 0
+      ? Number(options.bottomMarginFraction)
+      : 0.08;
+  const marginV = Math.round(height * (placement === 'bottom' ? bottomFraction : 0.08));
+  const marginH = Math.round(width * 0.06);
   const alignment = placement === 'top' ? 8 : placement === 'spaced' ? 5 : 2;
 
   // A dark outline is unreadable on dark text, and vice versa.
@@ -597,6 +609,23 @@ export async function burnCaptions(
     };
   }
 
+  return burnCaptionCues(inputPath, cues, rawStyle, outputPath);
+}
+
+/**
+ * Draw a GIVEN list of cues into the picture — the same libass pass `burnCaptions`
+ * uses, for callers whose timings come from somewhere other than a transcript
+ * (Faceless: her approved lines, spread across the delivered scene windows).
+ */
+export async function burnCaptionCues(
+  inputPath: string,
+  cues: CaptionCue[],
+  rawStyle?: unknown,
+  outputPath?: string,
+  assOptions: BuildAssOptions = {},
+): Promise<CaptionBurnResult> {
+  const { style, rejected } = sanitiseCaptionStyle(rawStyle);
+
   if (!inputPath || !fs.existsSync(inputPath)) {
     return { success: false, error: `Captioned file source not found: ${inputPath}`, cues, wordCount: 0, style, rejected };
   }
@@ -608,7 +637,7 @@ export async function burnCaptions(
   const out = outputPath || path.join(os.tmpdir(), `captioned-${randomUUID().slice(0, 8)}.mp4`);
 
   try {
-    fs.writeFileSync(path.join(workDir, assName), buildAssDocument(cues, style, facts.width, facts.height), 'utf8');
+    fs.writeFileSync(path.join(workDir, assName), buildAssDocument(cues, style, facts.width, facts.height, assOptions), 'utf8');
 
     const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', path.resolve(inputPath)];
 
@@ -850,4 +879,4 @@ export async function applyCaptionsToCut(
   }
 }
 
-export const editCaptionsService = { burnCaptions, applyCaptionsToCut, sanitiseCaptionStyle, buildCaptionCues };
+export const editCaptionsService = { burnCaptions, burnCaptionCues, applyCaptionsToCut, sanitiseCaptionStyle, buildCaptionCues };
