@@ -1,6 +1,7 @@
 import { reasoningEngine, isPlannerTimeout } from './reasoningEngine.js';
 import { buildTransformationPlannerRule } from './creativeTransformation.js';
 import { editorConsultInstructions } from './editConsultantScope.js';
+import { facelessConsultInstructions } from './facelessConsultantScope.js';
 import { buildCondenseSystemPrompt } from './condenseToFit.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -112,6 +113,40 @@ ${buildTransformationPlannerRule()}
 
 WHAT TO RETURN: ONLY the JSON object the request describes (a "scenes" array, plus "soraContent" / "avatarLook" / "componentAssignments" when the request asks for them). No "classification", no "prompt", no "response", no markdown fences, no commentary.`;
 }
+/**
+ * The CONSULT MODE block of the router prompt, pure and exported so a $0 test
+ * can assert the exact text the model receives in each chat.
+ *
+ * `faceless` = the Faceless chat (owner, Dec 22). Faceless can set the look,
+ * where the captions sit and the CTA text — but NOT how the captions look:
+ * Faceless captions are fixed white with a black outline. So the style-offering
+ * lines ("cover vibe/colors, fonts", "warm amber + a clean sans-serif") are
+ * dropped for Faceless and `facelessConsultInstructions()` takes their place.
+ * Every other chat gets the consultant byte-for-byte as it was.
+ */
+export function buildConsultInstructions(opts: { actionHint?: string; faceless?: boolean } = {}): string {
+  const actionHint = opts.actionHint;
+  const faceless = !!opts.faceless;
+  const styleOfferInstructions = faceless
+    ? ''
+    : `- You may still offer a concrete pick for things they asked you to style (vibe, colors, font, effects) — one per message, with a 1-clause reason drawn from their message.`;
+  const skipQuestionLine = faceless
+    ? `- ONLY SKIP a question (and instead rely on what's already stated) when the user OR the client has SPECIFICALLY already given that answer — e.g. they already named the look, the captions placement, or the CTA text. Otherwise you ALWAYS ask — and any pick you offer alongside the question must come from THEIR message, never from a stock default.`
+    : `- ONLY SKIP a question (and instead rely on what's already stated) when the user OR the client has SPECIFICALLY already given that answer — e.g. they already named the vibe, font style, colors, or background. Otherwise you ALWAYS ask — and any pick you offer alongside the question must come from THEIR message, never from a stock default.`;
+  const styleSuggestionLines = faceless
+    ? ''
+    : `- Be proactive: make confident suggestions. "I think warm amber + a clean sans-serif would trend well — want me to apply that?"\n- Cover vibe/colors, fonts, CTA/text, effects — one area per message, and only if still undecided.`;
+  const captionsLine = faceless
+    ? `- CAPTIONS can only be placed TOP, BOTTOM, or SPREAD DOWN the frame — ONE place for the whole clip — and every one of those is horizontally CENTRED. NEVER ask about left, centre or right placement, and never ask about a part of the clip, a scene or a time range.`
+    : `- CAPTIONS (the editor's own step) can only be placed TOP, BOTTOM, or SPREAD DOWN the frame — ONE place for the whole clip — and every one of those is horizontally CENTRED. NEVER ask about left, centre or right placement, and never ask about a part of the clip, a scene or a time range.`;
+  const facelessInstructions = faceless ? `\n${facelessConsultInstructions()}` : '';
+  return `\nCONSULT MODE: You are chatting with the user to refine their idea before generation. CRITICAL RULES:\n- NEVER ask a clarifying question about anything already answered in the conversation history OR listed in SETTLED DECISIONS below. Those are locked facts.\n- Never ask about UI-set controls (duration, voice, tone, platform, aspect ratio). If the user or SETTLED DECISIONS already states a duration, voice, or tone, treat it as final — do NOT ask "how long?", "what voice?", etc. again.\n- Ask at most ONE genuinely new clarifying question per reply, and only when the info is truly missing and not decided.\n- WHAT THE USER DESCRIBES IS THE INSTRUCTION, NOT A SUGGESTION. Anything they state (subject, scene, background, colors, mood) is used EXACTLY as stated — never replaced by your own idea of what looks good.
+- NEVER INVENT A SUBJECT OR BACKGROUND. If the user has not said what should be in the video (who or what is on screen, where it happens), ASK them — that is their decision, not yours. You may offer a concrete option, but it MUST be built out of THEIR OWN words and THEIR product/brand, with a 1-clause reason tied to what they told you. If their message gives you nothing to build on, ask an open question instead of offering an invented one.
+- BANNED STOCK CLICHÉS (never offer, never fall back to): a man standing in front of a gold tower, a skyscraper, a businessperson in a suit, a handshake, a generic "cozy home-studio scene". These are the blandest possible answer and the user has explicitly rejected them.
+- LOOKS YOU MAY OFFER (ONLY these three — they are the looks the video can actually render): (1) "clean tech UI + abstract gradient", (2) "stylized 2D illustration animation", (3) "photoreal creator desk". Offer one of these wordings exactly — NEVER promise a look outside this list, because the pipeline cannot make it.
+${styleOfferInstructions}\n${skipQuestionLine}\n${styleSuggestionLines}\n- NEVER offer: voice-over, music, sound effects, audio, narration, specific actors. Videos are silent — visuals only.\n${captionsLine}\n- When the user says "generate", "let's go", "I'm ready", or "yes that's good": reply "${consultGenerateReply(actionHint)}" and set needsRefinement=false.\n- Always classify as "ai_assistant" and fill the "response" field. NEVER classify as video_creation, image_creation, video_editing, image_editing, or final_rendering.${facelessInstructions}`;
+}
+
 // ─── AI Router Service ───────────────────────────────────────────────────────
 
 export class AiRouterService {
@@ -136,7 +171,7 @@ export class AiRouterService {
       ? buildPlannerSystemPrompt()
       : isCondense
         ? buildCondenseSystemPrompt()
-        : this.buildSystemPrompt(request.brandContext, request.mode, request.lockedFacts, request.actionHint, request.context === 'editor');
+        : this.buildSystemPrompt(request.brandContext, request.mode, request.lockedFacts, request.actionHint, request.context === 'editor', request.context === 'faceless');
     const userMessage = isPlanner
       ? this.buildPlannerUserMessage(request)
       : isCondense
@@ -198,7 +233,7 @@ export class AiRouterService {
     };
   }
 
-  private buildSystemPrompt(brandContext?: RouterRequest['brandContext'], mode?: RouterRequest['mode'], lockedFacts?: Record<string, any>, actionHint?: string, editorMode?: boolean): string {
+  private buildSystemPrompt(brandContext?: RouterRequest['brandContext'], mode?: RouterRequest['mode'], lockedFacts?: Record<string, any>, actionHint?: string, editorMode?: boolean, facelessMode?: boolean): string {
     const memoryBlock = lockedFacts && Object.keys(lockedFacts).length
       ? `\nSETTLED DECISIONS (do not re-ask — treat as already confirmed by the user):\n${Object.entries(lockedFacts)
           .filter(([,v]) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0))
@@ -209,11 +244,7 @@ export class AiRouterService {
       : '';
 
     const consultInstructions = mode === 'consult'
-      ? `\nCONSULT MODE: You are chatting with the user to refine their idea before generation. CRITICAL RULES:\n- NEVER ask a clarifying question about anything already answered in the conversation history OR listed in SETTLED DECISIONS below. Those are locked facts.\n- Never ask about UI-set controls (duration, voice, tone, platform, aspect ratio). If the user or SETTLED DECISIONS already states a duration, voice, or tone, treat it as final — do NOT ask "how long?", "what voice?", etc. again.\n- Ask at most ONE genuinely new clarifying question per reply, and only when the info is truly missing and not decided.\n- WHAT THE USER DESCRIBES IS THE INSTRUCTION, NOT A SUGGESTION. Anything they state (subject, scene, background, colors, mood) is used EXACTLY as stated — never replaced by your own idea of what looks good.
-- NEVER INVENT A SUBJECT OR BACKGROUND. If the user has not said what should be in the video (who or what is on screen, where it happens), ASK them — that is their decision, not yours. You may offer a concrete option, but it MUST be built out of THEIR OWN words and THEIR product/brand, with a 1-clause reason tied to what they told you. If their message gives you nothing to build on, ask an open question instead of offering an invented one.
-- BANNED STOCK CLICHÉS (never offer, never fall back to): a man standing in front of a gold tower, a skyscraper, a businessperson in a suit, a handshake, a generic "cozy home-studio scene". These are the blandest possible answer and the user has explicitly rejected them.
-- LOOKS YOU MAY OFFER (ONLY these three — they are the looks the video can actually render): (1) "clean tech UI + abstract gradient", (2) "stylized 2D illustration animation", (3) "photoreal creator desk". Offer one of these wordings exactly — NEVER promise a look outside this list, because the pipeline cannot make it.
-- You may still offer a concrete pick for things they asked you to style (vibe, colors, font, effects) — one per message, with a 1-clause reason drawn from their message.\n- ONLY SKIP a question (and instead rely on what's already stated) when the user OR the client has SPECIFICALLY already given that answer — e.g. they already named the vibe, font style, colors, or background. Otherwise you ALWAYS ask — and any pick you offer alongside the question must come from THEIR message, never from a stock default.\n- Be proactive: make confident suggestions. "I think warm amber + a clean sans-serif would trend well — want me to apply that?"\n- Cover vibe/colors, fonts, CTA/text, effects — one area per message, and only if still undecided.\n- NEVER offer: voice-over, music, sound effects, audio, narration, specific actors. Videos are silent — visuals only.\n- CAPTIONS (the editor's own step) can only be placed TOP, BOTTOM, or SPREAD DOWN the frame — ONE place for the whole clip — and every one of those is horizontally CENTRED. NEVER ask about left, centre or right placement, and never ask about a part of the clip, a scene or a time range.\n- When the user says "generate", "let's go", "I'm ready", or "yes that's good": reply "${consultGenerateReply(actionHint)}" and set needsRefinement=false.\n- Always classify as "ai_assistant" and fill the "response" field. NEVER classify as video_creation, image_creation, video_editing, image_editing, or final_rendering.`
+      ? buildConsultInstructions({ actionHint, faceless: facelessMode })
       : '';
 
     // THE EDIT BOX ASKS ONLY WHAT THE EDITOR CAN DRAW (owner, Dec 2). The chat
