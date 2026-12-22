@@ -79,6 +79,10 @@ import { approvedPlanDiffers, buildScriptPreview, planHash, plannedLookFromScene
 import { buildPlannerCastSection, castPromptClause, parseCastPlan, parseStoredCast, planNamesAPerson, resolveCastForPlan, type CastRender, type SceneCast } from './sceneCast.js';
 import { buildPlannerLookSection, resolvePlannedLook, type PlannedLook } from './sceneLook.js';
 import { ttsSpokenForm } from './ttsSpokenForm.js';
+// FACELESS CAPTIONS (owner, Dec 21): her captions placement, read off her own chat
+// answer, stored on the plan, shown in the preview, and burned into the delivered
+// file through the same ASS + libass path EDIT captions use.
+import { buildFacelessCaptionCues, burnFacelessCaptions, captionsPlacementFromConversation, captionsPlacementLabel, deliveredFlashWindow, normalizeCaptionsRecord } from './facelessCaptionsService.js';
 import {
   SINGLE_FRAME_CLAUSE,
   SINGLE_SHOT_CLAUSE,
@@ -6001,7 +6005,14 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       const name = String(p ?? '').trim();
       if (name && !platformsForRow.some((e) => e.toLowerCase() === name.toLowerCase())) platformsForRow.push(name);
     }
-    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:storedStatus,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:platformsForRow,style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(approvedPlan?{approvedPlan}:{}),...(typoFixes.length?{typoFixes:{count:typoFixes.length,fixes:typoFixes,clientMessage:typoFixesNotice(typoFixes)}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
+    // WHERE HER CAPTIONS SIT (owner, Dec 21): her own chat answer ("Bottom") never
+    // reached the output. Read it off her turns, store it on the plan (draft AND render
+    // project), and let the preview say it. No answer ⇒ no captions, never invented.
+    const captionsChoice = captionsPlacementFromConversation(input.conversation);
+    if (captionsChoice) {
+      trace(`faceless_captions_resolved project=${projectId} placement=${captionsChoice.placement} source=${captionsChoice.source}`);
+    }
+    await db.insert(schema.videoProjects).values({id:projectId,userId:input.userId,title:input.title||input.idea.slice(0,80),status:storedStatus,totalDuration:deliveredVideoDurationSeconds(planned),sceneCount:planned.length,script:planned,metadata:{requestedVisuals: requested,...(requestedImagery.length?{requestedImagery:{phrases:requestedImagery,applied:imageryPass.applied,scenes:imageryPass.scenes}}:{}),creativeTransformation:extractCreativeEssence(cleanIdea),platforms:platformsForRow,...(captionsChoice?{captions:captionsChoice}:{}),style:input.style||'',voice:input.voice||'',tone:input.tone||'',voiceId:isCatalogueVoice(input.voiceId)?input.voiceId:'',mood:input.mood||'',sourceImages:input.sourceImages||[],mode,soraCallBudget:budget,plan:{scenes:planned,soraCallBudget:budget},...(cast?{cast}:{}),selectedDurationSeconds: duration, plannedDurationSeconds: deliveredVideoDuration(planned),spans:spanPlans.map(({soraBlock,sceneNumbers,totalSeconds,prompt,windows})=>({soraBlock,sceneNumbers,totalSeconds,prompt,...(windows?{windows}:{})})),...(slotFit.report?{motionSlotFit:slotFit.report}:{}),conversation:input.conversation||[],components:inventory,componentsVerified:creation.componentsVerified,componentsMissing:creation.componentsMissing,componentsInjected:injected,componentAssignments: Object.keys(componentAssignments).length?componentAssignments:undefined,componentRepair: componentRepair.attempted.length?componentRepair:undefined,arcFlags:qc.arcFlags,f4:{sellingPoints:f4SellingPoints,narrationInjected:f4Narr.injected,narrationStillMissing:f4Narr.stillMissing,visualStrippedScenes:f4Visual.strippedScenes},narrationOverride: narrationOverride ? { script: narrationOverride, mapping: overridePlan?.mapping ?? [], expected: narrationOverride.length, spoken: overrideSpoken, source: narrationAuthoritative ? 'supplied-script' : 'narrationScript', authoritative: narrationAuthoritative } : undefined,linkInBioAllowed,linkInBioStrippedNarrationScenes:linkInBioPass.strippedNarrationScenes,linkInBioStrippedVisualScenes:linkInBioPass.strippedVisualScenes,narrationRoles:narrationRolesFinal,avatarLook:avatarPass.avatarLook || undefined,avatarRoleViolations:avatarRoleViolationsFinal,actionAbstractVisual:actionAudit.visualAbstract,actionAbstractNarration:actionAudit.narrationAbstract,onScreenOverlays:onScreenOverlaysMeta,visualPromptOverrides:visualPromptOverridesMeta,sceneDurationOverrides: sceneDurationOverrides ?? undefined,stillCoverFit: input.stillCoverFit === true,...(singleFrameMeta.medium || singleFrameMeta.scenes.some((s) => s.collapsed) ? { singleFrame: singleFrameMeta } : {}),...(Object.keys(repairsMeta).length?{repairs:repairsMeta}:{}),...(clientCopyMeta?{clientCopy:clientCopyMeta}:{}),...(approvedPlan?{approvedPlan}:{}),...(typoFixes.length?{typoFixes:{count:typoFixes.length,fixes:typoFixes,clientMessage:typoFixesNotice(typoFixes)}}:{}),...(sourceImagePlacementMeta?{sourceImagePlacement:sourceImagePlacementMeta}:{}),planner:plannerOutcome,...(planningFailure?{failureCode:planningFailure.code,error:planningFailure.message,planningFailure:{code:planningFailure.code,reason:plannerOutcome.reason,detail:planningFailure.detail,clientMessage:planningFailure.message}}:{}),...(componentsFailure?{failureCode:componentsFailure.code,error:componentsFailure.message,componentsFailure:{code:componentsFailure.code,detail:componentsFailure.detail,missing:componentsFailure.missing,clientMessage:componentsFailure.message}}:{})}});
     if (planningFailure) {
       trace(`planner_bypassed project=${projectId} reason=${plannerOutcome.reason} attempts=${plannerOutcome.attempts} detail=${plannerOutcome.detail} — refusing to render an unplanned video`);
       throw new PlanningFailedError(projectId, planningFailure);
@@ -6141,6 +6152,11 @@ const scriptBeforeFloor = parseScenePlan(generatedScript || {}, cleanIdea, durat
       // never the chat's promise.
       platforms: Array.isArray(meta.platforms) ? (meta.platforms as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0) : [],
       look: plannedLookFromScenes(scenes as Array<{ sceneNumber?: number | null; visualPrompt?: string | null }>),
+      // WHERE HER CAPTIONS SIT, read off the same plan record the render burns (owner, Dec 21).
+      captions: (() => {
+        const rec = normalizeCaptionsRecord(meta.captions);
+        return rec ? captionsPlacementLabel(rec.placement) : null;
+      })(),
     });
   }
 
@@ -6871,6 +6887,43 @@ if (!skipGeneration) {
       } catch (fitErr: any) {
         trace(`duration_fit_failed project=${projectId} error=${fitErr?.message}`);
       }
+      // ── HER WORDS AS CAPTIONS, WHERE SHE SAID (owner, Dec 21) ───────────────
+      // Runs on the DELIVERED file (after applyAssemblyOverlays and the length fit),
+      // so the times are delivered seconds and the bytes she downloads carry the
+      // captions. The words are the approved scene lines — the real spelling, never
+      // the TTS spoken form. Cues inside the end-flash window are suppressed.
+      let captionsBurned: { placement: string; cues: number } | undefined;
+      const captionsChoice = normalizeCaptionsRecord((pmeta as any)?.captions);
+      if (captionsChoice) {
+        try {
+          const capScale = durationFit?.applied ? durationFit.factor : 1;
+          const capEnd = durationFit?.applied ? durationFit.after : probeDuration(assembled);
+          const capStarts = sceneStarts.map((st) => st * capScale);
+          const capLines = complete.map((sc: any, idx: number) => {
+            const startSec = capStarts[idx] ?? 0;
+            const nextStart = idx + 1 < capStarts.length ? capStarts[idx + 1] : capEnd;
+            const endSec = Math.min(startSec + (sceneSeconds[idx] ?? 0) * capScale, nextStart, capEnd);
+            return { sceneNumber: Number(sc.sceneNumber), text: String(sc.narration ?? '').trim(), startSec, endSec };
+          });
+          const flashWin = deliveredFlashWindow({ flash: overlaySpec?.flash ?? null, deliveredEndSec: capEnd, timeScale: capScale });
+          const cues = buildFacelessCaptionCues({ lines: capLines, flashWindow: flashWin });
+          if (cues.length) {
+            const captioned = path.join(dir, 'final_captions.mp4');
+            const burn = await burnFacelessCaptions(assembled, cues, captionsChoice.placement, captioned);
+            if (burn.success && burn.outputPath) {
+              assembled = burn.outputPath;
+              captionsBurned = { placement: captionsChoice.placement, cues: cues.length };
+              trace(`faceless_captions_burned project=${projectId} placement=${captionsChoice.placement} cues=${cues.length}`);
+            } else {
+              trace(`faceless_captions_burn_failed project=${projectId} placement=${captionsChoice.placement} error=${burn.error || burn.reason || 'unknown'}`);
+            }
+          } else {
+            trace(`faceless_captions_skipped project=${projectId} placement=${captionsChoice.placement} reason=no-cues`);
+          }
+        } catch (capErr: any) {
+          trace(`faceless_captions_failed project=${projectId} error=${capErr?.message}`);
+        }
+      }
       // ── IS HER PHOTO ACTUALLY IN THESE FRAMES? (roadmap 78) ──────────────
       // Runs on THE FILE SHE ACTUALLY DOWNLOADS: after the length fit, so the pixels
       // measured are the pixels uploaded — not a file that gets re-cut afterwards.
@@ -7175,6 +7228,7 @@ if (!skipGeneration) {
             inBand: deliveredDurationInBand(delivered.seconds, selectedDurationSeconds),
           },
           ...(durationFit ? { durationFit } : {}),
+          ...(captionsBurned ? { captionsBurned } : {}),
           ...(narrationOverrun.length ? { narrationOverrunFitted: { scenes: narrationOverrun, fittedToSelection: durationFit?.applied === true } } : {}),
           variantExportCount: variantResults.length,
         }),
